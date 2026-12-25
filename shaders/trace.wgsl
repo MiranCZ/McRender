@@ -1,4 +1,4 @@
-#import mcrender::common::{Knobs, Frame, pcg, rand, r2, sobol2, PI, henyey_greenstein, luminance}
+#import mcrender::common::{Knobs, Frame, pcg, rand, r2, sobol2, PI, henyey_greenstein, luminance, value_noise}
 #import mcrender::sky::{sky_dome, sun_disc, sun_disc_soft, sample_sun, onb, fog_optical_depth,
     fog_inscatter, fog_ambient, fog_sample_distance}
 
@@ -80,6 +80,8 @@ const DIM_FOG_SUN: u32 = 32u;
 const DIM_PATH: u32 = 64u;
 /// One per translucent surface passed.
 const DIM_PANE: u32 = 96u;
+/// One per vertex: which way the unresolved ripples of a water surface tilt.
+const DIM_RIPPLE: u32 = 112u;
 
 /// This frame's point of sequence `dim`. Only for decisions made at most once a
 /// frame; anything drawn in a loop takes `rand` instead.
@@ -1040,29 +1042,209 @@ fn water_mix(diffuse: vec3<f32>, rd: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 /// Fresnel reflectance of water at normal incidence (n = 1.33).
 const F0_WATER: f32 = 0.02;
 
-fn wave_grad(xz: vec2<f32>, w: vec2<f32>, freq: f32, amp: f32, ph_rate: f32) -> vec2<f32> {
-    let ph = dot(w, xz) * freq + knobs.wave_phase * ph_rate;
-    return w * (amp * freq * cos(ph));
+/// Fetch at which water is as open as it gets; matches `water::OPEN_MAX`.
+const OPEN_MAX: f32 = 256.0;
+/// Fetch by which the waves have grown to `wave_scale`, in blocks.
+const OPEN_FULL: f32 = 160.0;
+/// How many waves are summed, and the length of the shortest, in blocks.
+const WAVES: u32 = 24u;
+const RIPPLE: f32 = 0.16;
+/// Root mean square slope of open water at `wave_amplitude` 1.
+const OPEN_SLOPE: f32 = 0.5;
+/// The way the wind blows, as an angle in the horizontal plane.
+const WIND: f32 = 0.23;
+
+struct Water {
+    /// Normal of the waves a pixel can tell apart.
+    n: vec3<f32>,
+    /// Mean square slope of the ones it cannot.
+    rough: f32,
 }
 
-/// Wave normal for a water top face: the analytic gradient of a six-wave
-/// directional sine sum. The geometry stays a flat voxel top; only the shading
-/// normal tilts. `t` is the path distance to the surface, and it fades the
-/// gradient as the pixel footprint outgrows the waves -- the accumulator would
-/// average a sub-pixel wave field flat anyway, and fading it kills the glitter
-/// variance instead of converging through it.
-fn wave_normal(xz: vec2<f32>, t: f32) -> vec3<f32> {
-    let k = 2.0 * PI / knobs.wave_scale;
+/// How far the wind has blown over water to get here, in blocks: a few on a
+/// pond, `OPEN_MAX` at sea. Baked per four-block cell next to the water colour.
+fn water_fetch(xz: vec2<f32>) -> f32 {
+    let uv = (xz - vec2<f32>(vol.min.xz)) / (vec2<f32>(vol.biome_dims) * 4.0);
+    return unpack_fetch(textureSampleLevel(tint_map, samp, uv, 3, 0.0).a);
+}
+
+fn unpack_fetch(v: f32) -> f32 {
+    return exp2(v * log2(1.0 + OPEN_MAX)) - 1.0;
+}
+
+/// The surface of the water at `xz`, seen along `dir` from `t` away.
+///
+/// A sum of waves from `wave_scale` down to ripples, spread around the wind.
+/// The geometry stays a flat voxel top; only the shading normal tilts.
+///
+/// How high the spectrum reaches is set by the fetch, the way it is on real
+/// water: waves grow longer, as its 2/3 power, and steeper the further the wind
+/// has pushed them. So a pond gets only the shortest of these waves and those
+/// faint, a lake gets chop, and only open sea gets all of them.
+///
+/// Nothing in it repeats. Each wave drifts in and out of step with itself under
+/// its own noise, so crests are a few waves long and no two groups line up, and
+/// slow gusts roughen some stretches of open water and leave others slick.
+///
+/// Waves too small for the pixel are not dropped. What they would have added to
+/// the slope comes back as `rough`, for `ripple_normal` to draw from: far water
+/// is a blurred mirror, not a flat one.
+fn water_surface(xz: vec2<f32>, dir: vec3<f32>, t: f32, fetch: f32) -> Water {
+    // Positions relative to a fixed coarse grid: the shortest waves need more
+    // phase than an f32 has left at the world border, and an origin taken from
+    // the window itself would move the waves whenever the window moves.
+    let p = xz - floor(vec2<f32>(vol.min.xz) / 4096.0) * 4096.0;
+    let open = clamp(fetch / OPEN_FULL, 0.004, 1.0);
+    let longest = knobs.wave_scale * pow(open, 2.0 / 3.0);
+    let steep = knobs.wave_amplitude * OPEN_SLOPE * pow(open, 0.45);
+
+    // Gusts are longer than they are wide, and need room to show.
+    let wind = vec2<f32>(cos(WIND), sin(WIND));
+    let along = vec2<f32>(dot(p, wind), dot(p, vec2<f32>(-wind.y, wind.x)));
+    let gust = value_noise(along * vec2<f32>(0.006, 0.013) + 11.7) * 0.6
+        + value_noise(along * vec2<f32>(0.019, 0.047) + 53.1) * 0.4;
+    let gusty = mix(1.0, mix(0.25, 1.6, smoothstep(0.3, 0.7, gust)), smoothstep(0.05, 0.6, open));
+
+    // A pixel is far longer on the water along the view than across it.
+    let flat_dir = dir.xz / max(length(dir.xz), 1e-4);
+    let width = t * knobs.pixel_cone;
+    let footprint = vec2<f32>(width / max(abs(dir.y), 0.01), width);
+
     var g = vec2<f32>(0.0);
-    g += wave_grad(xz, normalize(vec2<f32>(1.00, 0.23)), k, 1.0, 1.0);
-    g += wave_grad(xz, normalize(vec2<f32>(-0.41, 1.00)), k * 1.61, 0.55, 1.7);
-    g += wave_grad(xz, normalize(vec2<f32>(0.71, -0.66)), k * 2.70, 0.30, 2.3);
-    g += wave_grad(xz, normalize(vec2<f32>(-0.88, -0.31)), k * 4.40, 0.18, 3.1);
-    g += wave_grad(xz, normalize(vec2<f32>(0.35, 0.93)), k * 7.30, 0.06, 4.3);
-    g += wave_grad(xz, normalize(vec2<f32>(-0.94, 0.20)), k * 11.9, 0.035, 5.9);
-    let fade = 1.0 / (1.0 + 40.0 * t * knobs.pixel_cone / knobs.wave_scale);
-    g *= knobs.wave_amplitude * fade;
-    return normalize(vec3<f32>(-g.x, 1.0, -g.y));
+    var lost = 0.0;
+    var total = 0.0;
+    let span = log(RIPPLE / knobs.wave_scale);
+    for (var i = 0u; i < WAVES; i++) {
+        let u = (f32(i) + 0.5) / f32(WAVES);
+        let len = knobs.wave_scale * exp(span * u);
+        // Golden-ratio steps spread the directions evenly however many of the
+        // waves a stretch of water has. Long waves keep to the wind, ripples
+        // run every way.
+        let s = fract(f32(i) * 0.61803399 + 0.31);
+        let angle = WIND + (s * 2.0 - 1.0) * mix(1.0, 2.8, u);
+        let d = vec2<f32>(cos(angle), sin(angle));
+        let k = 2.0 * PI / len;
+
+        let share = pow(len / knobs.wave_scale, 0.7);
+        total += share;
+        let cut = len / (longest * 1.3);
+        let c2 = cut * cut;
+        // Gusts are too brief to raise anything but the short waves.
+        let power = share / (1.0 + c2 * c2 * c2) * mix(1.0, gusty * gusty, smoothstep(0.1, 0.6, u));
+
+        let across = k * length(footprint
+            * vec2<f32>(dot(d, flat_dir), d.x * flat_dir.y - d.y * flat_dir.x));
+        let keep = exp(-across * across * 0.125);
+        lost += power * (1.0 - keep * keep);
+        if (keep > 0.01 && power > 1e-4) {
+            let drift = value_noise(p / (len * 3.7) + vec2<f32>(s * 97.0, u * 61.0));
+            // The phase moves each wave the distance time would.
+            let ph = dot(d, p) * k + drift * 4.0 * PI + s * 40.0
+                + knobs.wave_phase * sqrt(k) * 1.4;
+            // Peaked crests and flat troughs. 3.05 makes the slope's mean
+            // square one.
+            g += d * (cos(ph) * exp(sin(ph) - 1.0) * 3.05 * sqrt(power) * keep);
+        }
+    }
+    let norm = steep / sqrt(total);
+    g *= norm;
+    var out: Water;
+    out.n = normalize(vec3<f32>(-g.x, 1.0, -g.y));
+    out.rough = lost * norm * norm;
+    return out;
+}
+
+/// What water looks like where its floor is not known: outside the window. `body`
+/// is the colour it would be if it had none, which is a much brighter blue than
+/// the water inside the window shows. So it gets a pale floor as deep as water
+/// this open tends to be, seen through `slant` times that depth.
+fn unseen_floor(body: vec3<f32>, water_c: vec3<f32>, fetch: f32, slant: f32) -> vec3<f32> {
+    let depth = mix(3.0, 18.0, clamp(fetch / OPEN_FULL, 0.0, 1.0)) / knobs.water_clarity;
+    let up = pow(water_c, vec3<f32>(depth * slant));
+    let down = pow(water_c, vec3<f32>(depth));
+    return body * (vec3<f32>(1.0) - up) + body / water_c * (0.3 * up * down);
+}
+
+/// One of the tilts a pixel's worth of small waves has, out of those that face
+/// the viewer: the GGX visible normal distribution, sampled as a spherical cap
+/// (Dupuy and Benyoub 2023). At a low angle most of what shows is the near side
+/// of some ripple, which is what darkens distant water and stretches what it
+/// reflects. Picking tilts regardless of the view gets neither.
+fn ripple_normal(w: Water, dir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
+    // A crest leaning away from the viewer is hidden behind the one before it.
+    let facing = dot(w.n, -dir);
+    let n = select(normalize(w.n - dir * (0.02 - facing)), w.n, facing >= 0.02);
+    if (w.rough < 1e-7) { return n; }
+    let a = sqrt(w.rough);
+    let m = onb(n);
+    let v = -dir * m;
+    let s = normalize(vec3<f32>(v.xy * a, v.z));
+    let z = (1.0 - u.y) * (1.0 + s.z) - s.z;
+    let r = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    let phi = 2.0 * PI * u.x;
+    let h = vec3<f32>(r * cos(phi), r * sin(phi), z) + s;
+    return m * normalize(vec3<f32>(h.xy * a, max(h.z, 1e-6)));
+}
+
+/// How likely `ripple_normal` is to send a ray from `dir` towards `l`, per
+/// steradian and before the odds of reflecting at all. In y, the light a unit of
+/// irradiance from there sends back, before Fresnel.
+fn ripple_lobe(w: Water, dir: vec3<f32>, l: vec3<f32>, h: vec3<f32>) -> vec2<f32> {
+    let nl = max(dot(w.n, l), 0.0);
+    let nv = max(dot(w.n, -dir), 0.02);
+    let nh = max(dot(w.n, h), 0.0);
+    let a2 = max(w.rough, 1e-7);
+    let q = nh * nh * (a2 - 1.0) + 1.0;
+    let d = a2 / (PI * q * q);
+    let sv = sqrt(nv * nv * (1.0 - a2) + a2);
+    let sl = sqrt(nl * nl * (1.0 - a2) + a2);
+    return vec2<f32>(0.5 * d / (nv + sv), 0.5 * d * nl / max(nl * sv + nv * sl, 1e-6));
+}
+
+/// The share of the sun that is left to whichever of two ways of finding it had
+/// the odds `a`, when the other had `b`. Water finds its sun both by reflecting
+/// a ray and by aiming one. Smooth water reflects better than it aims and rough
+/// water the reverse; weighing them like this takes from each what it is good
+/// at, and the rare lucky ray that would leave a white dot counts for little.
+fn sun_share(a: f32, b: f32) -> f32 {
+    return a * a / max(a * a + b * b, 1e-12);
+}
+
+/// The sun aimed at: what `l`, picked evenly out of the widened disc, sends back
+/// off the waves a pixel cannot tell apart. Not shadowed.
+fn ripple_sun(w: Water, dir: vec3<f32>, l: vec3<f32>) -> vec3<f32> {
+    if (w.rough < 1e-6 || dot(w.n, l) <= 0.0 || l.y <= 0.0) { return vec3<f32>(0.0); }
+    let h = normalize(l - dir);
+    let f = water_fresnel(dir, h);
+    let lobe = ripple_lobe(w, dir, l, h);
+    let share = sun_share(1.0 / knobs.spec_sun_solid_angle, f * lobe.x);
+    return knobs.sun_color * (knobs.sun_intensity * PI * lobe.y * f * share);
+}
+
+/// The sun's share for a ray that was reflected off `n` instead.
+fn mirror_share(w: Water, dir: vec3<f32>, l: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (w.rough < 1e-6) { return 1.0; }
+    return sun_share(water_fresnel(dir, n) * ripple_lobe(w, dir, l, n).x, 1.0 / knobs.spec_sun_solid_angle);
+}
+
+/// A direction in the disc a rough mirror sees; see `sun_disc_soft`.
+fn sample_sun_soft(u: vec2<f32>) -> vec3<f32> {
+    let c = mix(knobs.spec_sun_cos_radius, 1.0, u.x);
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let phi = 2.0 * PI * u.y;
+    return normalize(onb(knobs.sun_dir) * vec3<f32>(s * cos(phi), s * sin(phi), c));
+}
+
+/// Mirror `dir` off a wave. A steep one can send a low reflection under the flat
+/// surface; that is folded back up, and kept off the coplanar tops around it.
+fn wave_reflect(dir: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    var r = reflect(dir, n);
+    r.y = max(abs(r.y), 0.02);
+    return normalize(r);
+}
+
+fn water_fresnel(dir: vec3<f32>, n: vec3<f32>) -> f32 {
+    return F0_WATER + (1.0 - F0_WATER) * pow(1.0 - max(dot(-dir, n), 0.0), 5.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1284,8 @@ struct HzHit {
     albedo: vec3<f32>,
     normal: vec3<f32>,
     water: bool,
+    /// Of the water, if that is what it is. See `water_fetch`.
+    fetch: f32,
     /// 0 in the ring's interior, 1 at its outer edge: how far to mix the shade
     /// into haze so the ring ends in a dissolve rather than in a second cut.
     fade: f32,
@@ -1312,6 +1496,7 @@ fn march_horizon(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HzHit 
         // an sRGB round trip through eight bits would not be.
         out.albedo = g8 * g8;
         out.water = (c & 0x01000000u) != 0u;
+        out.fetch = unpack_fetch(f32(c >> 25u) / 127.0);
 
         let hp = ro + rd * out.t;
         let centre = origin + vec2<f32>(span * 0.5);
@@ -1333,7 +1518,7 @@ fn march_horizon(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HzHit 
 /// kilometres away and already behind haze would cost far more than it shows.
 /// The shadow ray is the exception, because at a low sun one ridge darkening the
 /// next is most of what reads as relief.
-fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>) -> vec3<f32> {
+fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
     let p = ro + rd * h.t;
     var lit = 1.0;
     if (dot(h.normal, ldir) > 0.0) {
@@ -1343,10 +1528,16 @@ fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>) -> vec
     var c = h.albedo * (max(dot(h.normal, ldir), 0.0) * lit * knobs.sun_intensity * knobs.sun_color
         + analytic_ambient(h.normal));
     if (h.water) {
-        // Grazing water is nearly all reflection, so a distant sea has to mix in
-        // the sky the way the voxel water does or it reads as flat blue paint
-        // right where the two meet.
-        c = water_mix(c, rd, vec3<f32>(0.0, 1.0, 0.0));
+        c = unseen_floor(c, max(h.albedo, vec3<f32>(0.02)), h.fetch, 1.2);
+        // Grazing water is nearly all reflection, so a distant sea has to
+        // mirror the sky off the same waves the voxel water has, or the two
+        // part where they meet. The sun it may only see where it is lit.
+        let w = water_surface(p.xz, rd, h.t, h.fetch);
+        let n = ripple_normal(w, rd, u);
+        let r = wave_reflect(rd, n);
+        c = mix(c, sky_dome(knobs, r), water_fresnel(rd, n));
+        c += lit * (ripple_sun(w, rd, sample_sun_soft(u.yx))
+            + water_fresnel(rd, n) * mirror_share(w, rd, r, n) * sun_disc_soft(knobs, r));
     }
     return mix(c, fog_inscatter(knobs, rd), h.fade);
 }
@@ -1948,7 +2139,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         h.steps += hz.steps;
         if (hz.hit) {
             let hzl = sample_sun(knobs, sun_u);
-            hz_shade = shade_horizon(hz, ro, rd, hzl);
+            hz_shade = shade_horizon(hz, ro, rd, hzl, draw2(DIM_RIPPLE));
             albedo = hz.albedo;
             shadow_term = select(0.0, 1.0, dot(hz.normal, hzl) > 0.0);
         }
@@ -1981,7 +2172,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if ((flags & FLAG_WATER) != 0u) {
                 var nw = h.normal;
-                if (h.dir == 1u) { nw = wave_normal(hit_p.xz, h.t); }
+                if (h.dir == 1u) { nw = ripple_normal(water_surface(hit_p.xz, rd, h.t, water_fetch(hit_p.xz)), rd, draw2(DIM_RIPPLE)); }
                 color = water_mix(color, rd, nw);
             } else if (mat_alpha_mode(h.material) == ALPHA_TRANSLUCENT) {
                 // The fast preview cannot afford a second trace to see through
@@ -2022,6 +2213,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // The camera ray was aimed, not sampled, so it is a sharp lobe: seen
         // through a window, the sun is still the sun.
         var lobe = LOBE_SHARP;
+        // What is left of the disc for such a ray, where it was also aimed at.
+        var disc_share = 1.0;
         var water_top = 0.0;
         var water_c = vec3<f32>(1.0);
         var l_body = vec3<f32>(0.0);
@@ -2044,9 +2237,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (cur.material == 0u) {
                 if (seg == SEG_WATER) {
                     // Deep water: the t -> infinity limit of the absorption
-                    // integral. Exhaustion lands here too, deliberately --
-                    // the body colour, not black, not sky.
-                    radiance += gate * thru * l_body;
+                    // integral, or the likely floor of what goes on past the
+                    // window. Exhaustion lands here too, deliberately -- the
+                    // body colour, not black, not sky.
+                    radiance += gate * thru * unseen_floor(
+                        l_body, water_c, water_fetch(org.xz), 1.0 / max(-dir.y, 0.1));
                 } else if (!cur.exhausted) {
                     // Running out of steps is absorption, not sky.
                     if (depth == 0u) {
@@ -2066,7 +2261,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         // samples of one pixel. Widened so the estimator can
                         // find it; the irradiance is identical.
                         radiance += gate * thru
-                            * (sky_dome(knobs, dir) + sun_disc_soft(knobs, dir));
+                            * (sky_dome(knobs, dir) + disc_share * sun_disc_soft(knobs, dir));
                     } else {
                         // The dome excludes the disc: the sun was already added
                         // by the sampling at each vertex, and the disc here
@@ -2120,7 +2315,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if ((flags & FLAG_WATER) != 0u) {
                 var nw = n;
-                if (cur.dir == 1u) { nw = wave_normal(p.xz, path_t); }
+                var mirrored = 1.0;
+                if (cur.dir == 1u) {
+                    // Off a cosine bounce the exact wave does not matter, only
+                    // how rough they all are.
+                    let blur = select(1.0, 1e4, lobe == LOBE_SAMPLED);
+                    let u = draw2(DIM_RIPPLE + depth);
+                    let w = water_surface(p.xz, dir, path_t * blur, water_fetch(p.xz));
+                    nw = ripple_normal(w, dir, u);
+                    if (depth < nb) {
+                        mirrored = mirror_share(w, dir, reflect(dir, nw), nw);
+                        let l = sample_sun_soft(u.yx);
+                        let glint = gate * thru * ripple_sun(w, dir, l);
+                        // Most water is nowhere near the glitter path, and a
+                        // shadow ray there would find out nothing.
+                        if (luminance(glint) > 1e-3) {
+                            let sh = trace(org_bias + l * 1e-3, l, 512.0, 512u, true, false, true);
+                            radiance += glint * shadow_vis(sh);
+                        }
+                    }
+                }
 
                 if (depth >= nb) {
                     // Out of bounce budget -- water met deep in a path, or
@@ -2138,24 +2352,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     break;
                 }
 
-                let f = F0_WATER + (1.0 - F0_WATER) * pow(1.0 - max(dot(-dir, nw), 0.0), 5.0);
+                let f = water_fresnel(dir, nw);
                 if (draw2(DIM_PATH + depth * 4u + 2u).x < f) {
                     // Reflect, chosen with probability f and weighted 1/f:
                     // the throughput is exactly unchanged.
                     var rdir = reflect(dir, nw);
-                    if (cur.dir == 1u) {
-                        // A wave normal can send a grazing reflection under the
-                        // flat surface; fold it back up and keep it off the
-                        // coplanar neighbouring tops.
-                        rdir.y = max(abs(rdir.y), 0.02);
-                        rdir = normalize(rdir);
-                    }
+                    if (cur.dir == 1u) { rdir = wave_reflect(dir, nw); }
                     if (depth == 0u) { shadow_term = 1.0; }
                     seg = SEG_SPECULAR;
                     // A wave normal is a different mirror on every sample of
                     // the pixel, so its disc is the widened one whatever the
                     // path did before it.
                     lobe = LOBE_ROUGH;
+                    disc_share = mirrored;
                     nee_prev = false;
                     dir = rdir;
                     org = org_bias + dir * 1e-3;
@@ -2193,6 +2402,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // mirrors off, so a ray that crosses the body and leaves it is
                 // aimed no more precisely than one that bounced off the top.
                 lobe = LOBE_ROUGH;
+                disc_share = 1.0;
                 nee_prev = false;
                 dir = rdir;
                 org = p - n * (1.0 / 128.0) + dir * 1e-3;
@@ -2329,6 +2539,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The sun in this direction was already taken by the shadow ray
             // above, so nothing downstream may add the disc for it again.
             lobe = LOBE_SAMPLED;
+            disc_share = 1.0;
             nee_prev = nee_ran;
             cur = trace(org, dir, 512.0, 512u, true, false, false);
             depth += 1u;

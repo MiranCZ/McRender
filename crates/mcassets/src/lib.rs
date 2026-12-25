@@ -490,7 +490,7 @@ impl Assets {
 }
 
 /// sRGB -> linear. The renderer works in linear and tonemaps once at the end.
-fn srgb_to_linear(v: u8) -> f32 {
+pub fn srgb_to_linear(v: u8) -> f32 {
     let c = v as f32 / 255.0;
     if c <= 0.04045 {
         c / 12.92

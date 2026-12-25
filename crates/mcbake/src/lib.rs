@@ -14,6 +14,7 @@ pub mod lights;
 pub mod cache;
 pub mod horizon;
 pub mod survey;
+pub mod water;
 
 use anyhow::{Context, Result};
 use mcanvil::{

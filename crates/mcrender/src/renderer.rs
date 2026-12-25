@@ -260,13 +260,15 @@ impl Renderer {
         let material_buf = storage_buf(device, "materials", &mats);
         let index_buf = storage_buf(device, "brick-index", &vol.index);
         let pool_buf = storage_buf(device, "brick-pool", &vol.pool);
-        let horizon_buf = storage_buf(device, "horizon", horizon);
+        let mut ring = horizon.to_vec();
+        let open = mcbake::water::openness(vol, &assets.water_mask(), &assets.occluders(), &mut ring);
+        let horizon_buf = storage_buf(device, "horizon", &ring);
         let (emitters, field) = emitter_words(vol, assets);
         let lights = Lights::new(device, field, vol.index.len());
         let emitter_buf = storage_buf(device, "emitters", &emitters);
 
         let atlas_view = upload_atlas(gpu, &assets.atlas);
-        let tint_view = upload_tint(gpu, vol, assets);
+        let tint_view = upload_tint(gpu, vol, assets, &open);
         let tex_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1073,8 +1075,9 @@ fn upload_atlas(gpu: &Gpu, atlas: &mcassets::atlas::Atlas) -> wgpu::TextureView 
 ///
 /// Done on the CPU and sampled bilinearly rather than looked up per pixel from a
 /// biome id: the interpolation is what softens biome boundaries, which is also
-/// what Minecraft does, and it costs one texture fetch instead of two.
-fn upload_tint(gpu: &Gpu, vol: &BrickVolume, assets: &Assets) -> wgpu::TextureView {
+/// what Minecraft does, and it costs one texture fetch instead of two. `open`
+/// is [`mcbake::water::openness`], one value per cell.
+fn upload_tint(gpu: &Gpu, vol: &BrickVolume, assets: &Assets, open: &[u8]) -> wgpu::TextureView {
     let (w, h) = (vol.biome_dims[0].max(1), vol.biome_dims[1].max(1));
     let mut data = vec![0u8; (w * h * 4 * TINT_LAYERS) as usize];
     let plane = (w * h * 4) as usize;
@@ -1090,6 +1093,8 @@ fn upload_tint(gpu: &Gpu, vol: &BrickVolume, assets: &Assets) -> wgpu::TextureVi
             data[o + 2] = enc(c[2]);
             data[o + 3] = 255;
         }
+        // Water is opaque to this texture too; its alpha says how open it is.
+        data[(TINT_LAYERS as usize - 1) * plane + i * 4 + 3] = open.get(i).copied().unwrap_or(0);
     }
 
     let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {

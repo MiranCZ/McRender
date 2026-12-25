@@ -49,9 +49,10 @@ struct Knobs {
     cloud_base: f32,
     cloud_thickness: f32,
     cloud_scale: f32,
-    /// Steepness of the water's wave normals, 0 = mirror-flat.
+    /// Steepness of the waves on open water, 0 = mirror-flat. Smaller water is
+    /// calmer by itself; see `water_surface`.
     wave_amplitude: f32,
-    /// Wavelength of the longest wave, in blocks.
+    /// Wavelength of the longest wave on open water, in blocks.
     wave_scale: f32,
     /// Placement of the wave field, like `cloud_wind`: place, don't animate.
     wave_phase: f32,

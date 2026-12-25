@@ -277,7 +277,28 @@ local ridge — erring long there means erring bright, the direction the analyti
 term errs in anyway. The horizon ring casts no volumetric shadow, as it casts
 none at all.
 
-The water carries its own set, equally deliberate. Waves perturb only the
+How big the waves are depends on the water. Wind raises waves in proportion to
+how far it has blown over water, so the bake measures that distance, the fetch,
+for every four-block cell, averaged over 16 directions and with the horizon
+ring's water counted in: a few blocks on a pond, tens on a river or a lake, 256
+at sea. A pond gets faint ripples and stays close to a mirror, a lake gets chop,
+and only open water gets the `wave amplitude` and `wave length` the panel asks
+for. The surface itself is 24 waves from that length down to 16 cm, spread
+around the wind. Each drifts out of step with itself under its own noise, so no
+stretch repeats another, and slow gusts leave patches rough and patches slick.
+
+Waves too small for a pixel become roughness instead of being dropped, which is
+what makes the far side of a lake a stretched, darker mirror rather than a flat
+one. The sun is then looked for in two ways, by reflecting a ray and by aiming
+one, and each is weighted by how likely it was to succeed. That is what keeps
+the glitter path free of white dots: at 64 samples, a low view over a lake has
+a tenth of the noise it has when only reflected rays may find the sun. The
+ring's water uses the same waves and the same colours, over a floor assumed as
+deep as water that open tends to be, so the sea does not change at the edge of
+the window. Views full of water cost 10-15% more than they did with six fixed
+waves.
+
+The water carries its own set of limits, equally deliberate. Waves perturb only the
 shading normal — the geometry stays a flat voxel top, so silhouettes and the
 shoreline are still voxels. A refracted segment is billed as water for its
 whole length even where it exits through a side face, there are no caustics,
@@ -288,8 +309,7 @@ bounce light. Waterlogged blocks are dropped by the bake, so kelp and seagrass
 columns pierce the surface as air holes. A camera underwater is unsupported.
 At low sample counts water speckles — reflect/refract is a stochastic choice
 per sample and glitter is genuinely the sun disc found by perturbed mirror
-rays — and both converge with accumulation; the wave field also fades with
-distance so far water resolves to calm rather than shimmering forever. The sun
+rays — and both converge with accumulation. The sun
 disc a mirror sees is radiometrically consistent with its lighting effect (the
 old factor-pi gap is fixed), but the fp16 output ceiling caps disc radiance at
 60000: below ~0.9 degrees of angular diameter the visible disc saturates while

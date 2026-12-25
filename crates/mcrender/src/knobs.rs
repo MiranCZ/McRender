@@ -180,9 +180,10 @@ pub struct Settings {
     pub cloud_thickness: f32,
     pub cloud_scale: f32,
     pub cloud_wind: [f32; 2],
-    /// Steepness of the water's wave normals, 0 = mirror-flat.
+    /// Steepness of the waves on open water, 0 = mirror-flat. Smaller water is
+    /// calmer by itself.
     pub wave_amplitude: f32,
-    /// Wavelength of the longest wave, in blocks.
+    /// Wavelength of the longest wave on open water, in blocks.
     pub wave_scale: f32,
     /// Placement of the wave field, like `cloud_wind`: a stills tool wants to
     /// place the waves, not animate them.
