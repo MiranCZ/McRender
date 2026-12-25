@@ -54,8 +54,8 @@ const CACHE_MAGIC: u32 = 0x4d43_4830; // "MCH0"
 /// A ring stores baked colours, not material ids, so it goes stale whenever the
 /// colour a material resolves to moves. Bumped when models became element lists
 /// and a block's colour started coming from the face its top element declares,
-/// and again when water became the biome colour the window shows.
-const CACHE_VERSION: u32 = 3;
+/// and again when biome colours, water's first, were decoded as the window's are.
+const CACHE_VERSION: u32 = 4;
 
 /// Surface heights and colours on a square grid of `cell`-block cells.
 pub struct HorizonField {
@@ -527,12 +527,16 @@ pub fn bake_horizon_with(
     Ok(HorizonField { min, dims, cell, height, color, hole: [0.0; 4] })
 }
 
-/// Linear albedo of a surface material under a biome, the same rule the map
-/// uses: the mean sprite colour, tinted only where the block's up face is.
+/// Linear albedo of a surface material under a biome: the mean sprite colour,
+/// tinted only where the block's up face is.
+///
+/// Biome colours are sRGB, and the window's reach the shader through a texture
+/// that decodes them, so they are decoded here too; multiplied in raw they leave
+/// every distant meadow and forest far paler than the near ones. A material's
+/// constant tint is not decoded there and so not here either.
 ///
 /// Water is the exception. Its sprite is never seen, neither here nor in the
-/// window, where the biome colour alone is what the depths look like -- decoded,
-/// since the shader gets the window's through an sRGB texture.
+/// window, where the biome colour alone is what the depths look like.
 pub fn column_color(assets: &Assets, mat: usize, biome: u16) -> [f32; 3] {
     let mut c = assets.avg_color.get(mat).copied().unwrap_or([1.0; 3]);
     let Some(m) = assets.materials.get(mat) else { return c };
@@ -541,13 +545,14 @@ pub fn column_color(assets: &Assets, mat: usize, biome: u16) -> [f32; 3] {
         return c;
     }
     let t = assets.biomes.tint(biome);
+    let decode = |c: [f32; 3]| c.map(|v| mcassets::srgb_to_linear((v * 255.0 + 0.5) as u8));
     if m.tint_source == material::TINT_WATER {
-        return t.water.map(|v| mcassets::srgb_to_linear((v * 255.0 + 0.5) as u8));
+        return decode(t.water);
     }
     let tint = match m.tint_source {
-        material::TINT_GRASS => t.grass,
-        material::TINT_FOLIAGE => t.foliage,
-        material::TINT_DRY_FOLIAGE => t.dry_foliage,
+        material::TINT_GRASS => decode(t.grass),
+        material::TINT_FOLIAGE => decode(t.foliage),
+        material::TINT_DRY_FOLIAGE => decode(t.dry_foliage),
         material::TINT_CONST => [
             ((m.const_tint >> 16) & 0xff) as f32 / 255.0,
             ((m.const_tint >> 8) & 0xff) as f32 / 255.0,

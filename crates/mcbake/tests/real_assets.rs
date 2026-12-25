@@ -838,3 +838,22 @@ fn baking_a_real_window_resolves_materials_and_biomes() {
     eprintln!("biomes in window: {named:?}");
     assert_eq!(seen.len(), named.len(), "a biome id fell outside the table");
 }
+
+/// The ring colours a meadow on the CPU and the window colours it in the shader,
+/// through an sRGB texture. Skipping the decode on one side is a pale band
+/// around every world, which nothing but a pair of renders would show.
+#[test]
+fn distant_plants_are_as_dark_as_near_ones() {
+    let Some(a) = assets() else { return };
+    let biome = a.biomes.id("minecraft:plains").expect("plains");
+    let t = a.biomes.tint(biome);
+    let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    for (block, tint) in [("minecraft:grass_block", t.grass), ("minecraft:oak_leaves", t.foliage)] {
+        let mat = a.material_for(block, &props(&[])) as usize;
+        let far = mcbake::horizon::column_color(&a, mat, biome);
+        for k in 0..3 {
+            let near = a.avg_color[mat][k] * decode(tint[k]);
+            assert!((far[k] - near).abs() < 2e-3, "{block}: {far:?}, channel {k} should be {near}");
+        }
+    }
+}
