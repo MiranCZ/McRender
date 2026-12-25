@@ -66,7 +66,8 @@ Known approximations, all measured:
   per-biome stand-in block, such as leaves over forest or sand over desert. About 2.5% of coastal columns come
   back near y=0 and render as water instead of beach.
 - **Not vanilla.** Pumpkin aims for parity but is a separate implementation,
-  targeting MC 26.4.1 like the assets here. Its block-survival rules are
+  targeting MC 26.4.1 like the assets here. How close it comes is measured
+  [below](#without-the-server). Its block-survival rules are
   replaced by a reduced set in `crates/mcpumpkin/src/portal.rs`; the real ones
   live in Pumpkin's server crate.
 
@@ -311,6 +312,7 @@ mcrender pregen [options] <seed> <radius-in-blocks> [outdir]
   --center X,Z     centre of the generated area, in blocks (default: 0,0)
   --shape S        square|circle|diamond|ellipse|hexagon|pentagon|rectangle|star|triangle
   --pattern P      concentric|loop|spiral|csv|region
+  --pumpkin        use Pumpkin instead of Minecraft's server; see below
   --accept-eula    assert that the user has accepted Minecraft's EULA
   --xmx N          server heap, e.g. 8G
 ```
@@ -342,6 +344,33 @@ The launcher runs this same command as a separate process, and leaves its output
 McRender does not interrupt it; closing the terminal it was started from does.
 *Stop generating* has the server save and shut down,
 which can take a minute: killing it could tear a region file.
+
+### Without the server
+
+```
+cargo run --release -p mcrender -- pregen --pumpkin 12345 512 worlds/quick
+```
+
+`--pumpkin`, or *use Pumpkin instead of the Minecraft server* in the launcher, makes
+the world with the generator `scenic` uses. It needs no Java, no download and no EULA.
+It generates squares only, holds about 1 GB at most, and refuses a directory that already has a
+world in it. The real server in turn refuses a world made this way.
+
+**It is not quite the same world.** Against the real 26.4.1 server, for seed 12345 and
+radius 1100 (19,321 chunks):
+
+| | |
+|---|---|
+| blocks that are the same | 98.3% |
+| biomes that are the same | 99.97% |
+| columns whose top solid block is at the same height | 83% |
+| the same, ignoring trees and plants | 97.8% |
+| amethyst geodes | none, where the server made 280,000 blocks of them |
+| time on a 20-thread desktop | 19 s, against 34 s plus the server's start and downloads |
+
+So the ground is nearly the same, and trees and plants stand elsewhere. The save has blocks, biomes and heightmaps and nothing else: no light, no
+contents of chests and no generator settings. It is for rendering, and whether Minecraft
+opens it has not been tried.
 
 To re-measure the asset formats after a Minecraft version bump:
 

@@ -72,11 +72,17 @@ pub fn default_outdir(seed: &str) -> PathBuf {
 }
 
 pub fn run(o: &Options) -> Result<()> {
+    // Absolute, because the server is started inside it.
+    let dir = std::path::absolute(&o.outdir)?;
+    // The server would take that world for its own and carry on around it.
+    ensure!(
+        !dir.join(crate::pregen::PUMPKIN_TASK).exists(),
+        "{} holds a world made with --pumpkin; pick another name, or delete it first",
+        dir.display()
+    );
     let java = find_java()?;
     println!(":: java {}", java.display());
 
-    // Absolute, because the server is started inside it.
-    let dir = std::path::absolute(&o.outdir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
 
     // Before anything of Mojang's is fetched, not after.
@@ -107,7 +113,7 @@ pub fn run(o: &Options) -> Result<()> {
 /// Only the word counts. End of input does not: it is what `</dev/null` looks
 /// like, and what is left when the launcher that started this has been closed,
 /// and neither is a reason to abandon an hour of generation.
-fn listen_for_stop(cancel: Arc<AtomicBool>) {
+pub fn listen_for_stop(cancel: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(|l| l.ok()) {
             if line.trim() == STOP {

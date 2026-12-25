@@ -11,6 +11,7 @@ mod launcher;
 mod lights;
 mod map;
 mod pregen;
+mod quick;
 mod prepare;
 mod preset;
 mod renderer;
@@ -280,7 +281,8 @@ enum Cmd {
     ///
     /// Needs Java 25 or newer and the network. Downloads the server from Mojang
     /// once you have accepted Minecraft's EULA, then Fabric and Chunky, and
-    /// reuses all of it when run again.
+    /// reuses all of it when run again. `--pumpkin` needs none of that, but does
+    /// not make quite the same world.
     Pregen {
         /// World seed.
         #[arg(allow_negative_numbers = true)]
@@ -298,6 +300,14 @@ enum Cmd {
         #[arg(long, default_value = "region",
               value_parser = ["concentric", "loop", "spiral", "csv", "region"])]
         pattern: String,
+        /// Generate with Pumpkin, a separate rewrite of Minecraft's generator,
+        /// instead of the real server: no Java, no download, no EULA.
+        ///
+        /// Close to the real world of the same seed, but not the same one: trees
+        /// and plants stand elsewhere and amethyst geodes are missing. For
+        /// rendering only; Minecraft itself may not open the save. Squares only.
+        #[arg(long, conflicts_with_all = ["shape", "pattern", "xmx", "accept_eula"])]
+        pumpkin: bool,
         /// Assert that the user has accepted Minecraft's EULA.
         #[arg(long)]
         accept_eula: bool,
@@ -626,7 +636,7 @@ fn main() -> Result<()> {
             )
         }
 
-        Cmd::Pregen { seed, radius, outdir, center, shape, pattern, accept_eula, xmx } => {
+        Cmd::Pregen { seed, radius, outdir, center, shape, pattern, pumpkin, accept_eula, xmx } => {
             let center = match &center {
                 Some(c) => {
                     let (x, z) = parse_pair::<i32>(c, ",", "--center")?;
@@ -635,7 +645,8 @@ fn main() -> Result<()> {
                 None => None,
             };
             let outdir = outdir.unwrap_or_else(|| server::default_outdir(&seed));
-            server::run(&server::Options {
+            let run = if pumpkin { quick::run } else { server::run };
+            run(&server::Options {
                 seed,
                 radius,
                 center,

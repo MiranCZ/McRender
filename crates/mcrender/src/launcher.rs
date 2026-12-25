@@ -115,6 +115,7 @@ pub struct Launcher {
     gen_center: [i32; 2],
     gen_at_origin: bool,
     gen_shape: usize,
+    gen_pumpkin: bool,
     pub eula_accepted: bool,
     /// Set by the stop button while a generation run is live.
     pub stop_pregen: bool,
@@ -155,6 +156,7 @@ impl Launcher {
             gen_center: [0, 0],
             gen_at_origin: true,
             gen_shape: 0,
+            gen_pumpkin: false,
             eula_accepted: false,
             stop_pregen: false,
             survey: None,
@@ -320,6 +322,7 @@ impl Launcher {
             gen_center,
             gen_at_origin,
             gen_shape,
+            gen_pumpkin,
             eula_accepted: eula,
             ..
         } = self;
@@ -369,13 +372,16 @@ impl Launcher {
                         ui.end_row();
 
                         ui.label("shape");
-                        egui::ComboBox::from_id_salt("shape")
-                            .selected_text(SHAPES[*gen_shape])
-                            .show_ui(ui, |ui| {
-                                for (i, s) in SHAPES.iter().enumerate() {
-                                    ui.selectable_value(gen_shape, i, *s);
-                                }
-                            });
+                        // Pumpkin makes squares; the choice comes back with the server.
+                        ui.add_enabled_ui(!*gen_pumpkin, |ui| {
+                            egui::ComboBox::from_id_salt("shape")
+                                .selected_text(SHAPES[if *gen_pumpkin { 0 } else { *gen_shape }])
+                                .show_ui(ui, |ui| {
+                                    for (i, s) in SHAPES.iter().enumerate() {
+                                        ui.selectable_value(gen_shape, i, *s);
+                                    }
+                                });
+                        });
                         ui.end_row();
 
                         ui.label("centre");
@@ -394,22 +400,37 @@ impl Launcher {
                     // deliberately numbers rather than a map. Picking on a map
                     // is what the survey above is for, once a world exists.
                     let chunks = (*gen_radius as u64 / 8).pow(2);
-                    ui.small(format!(
-                        "~{chunks} chunks. Minutes to hours, and it needs Java 25 or \
-                         newer and the network."
-                    ));
-
                     ui.separator();
-                    ui.hyperlink_to("Minecraft EULA", "https://aka.ms/MinecraftEULA");
-                    ui.checkbox(eula, "I have read and accept it");
+                    ui.checkbox(gen_pumpkin, "use Pumpkin instead of the Minecraft server");
+                    if *gen_pumpkin {
+                        ui.small(format!(
+                            "~{chunks} chunks. Usually faster, and it needs no Java, no \
+                             download and no EULA."
+                        ));
+                        ui.colored_label(
+                            WARN,
+                            "Not quite the real world of this seed: Pumpkin is a separate \
+                             rewrite of Minecraft's generator. Trees and plants stand \
+                             elsewhere and amethyst geodes are missing. For rendering only; \
+                             Minecraft itself may not open it.",
+                        );
+                    } else {
+                        ui.small(format!(
+                            "~{chunks} chunks. Minutes to hours, and it needs Java 25 or \
+                             newer and the network."
+                        ));
+                        ui.hyperlink_to("Minecraft EULA", "https://aka.ms/MinecraftEULA");
+                        ui.checkbox(eula, "I have read and accept it");
+                    }
+                    let agreed = *gen_pumpkin || *eula;
                     let ready = !busy
-                        && *eula
+                        && agreed
                         && !gen_seed.trim().is_empty()
                         && !gen_name.trim().is_empty();
                     if ui.add_enabled(ready, egui::Button::new("generate")).clicked() {
                         generate = true;
                     }
-                    if !*eula {
+                    if !agreed {
                         ui.small("Running a Minecraft server requires accepting the EULA.");
                     }
                 });
@@ -462,6 +483,9 @@ impl Launcher {
                             "pregenerated {} radius {:.0} around {:.0},{:.0}  (x {tx0}..{tx1} · z {tz0}..{tz1})",
                             t.shape, t.radius, t.center[0], t.center[1],
                         ));
+                        if t.pumpkin {
+                            ui.small("made with Pumpkin, so not quite this seed's real world");
+                        }
                     }
                     if let Some(dv) = w.data_version {
                         ui.small(format!(
@@ -654,6 +678,7 @@ impl Launcher {
                 radius: self.gen_radius,
                 center: (!self.gen_at_origin).then_some(self.gen_center),
                 shape: SHAPES[self.gen_shape].to_string(),
+                pumpkin: self.gen_pumpkin,
                 outdir: self.worlds_dir.join(crate::import::slug(&self.gen_name)),
             });
         }

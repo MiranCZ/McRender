@@ -7,7 +7,8 @@
 //!
 //! Progress comes out of `pregen.log`, which Chunky writes once a second and
 //! which already carries everything a progress bar wants -- percentage, ETA,
-//! rate -- and rather more than the command itself prints.
+//! rate -- and rather more than the command itself prints. `--pumpkin` runs no
+//! server and so has no Chunky; it writes the same lines under its own name.
 
 use anyhow::{Context, Result};
 use std::{
@@ -34,7 +35,7 @@ pub struct Progress {
 /// the first seconds of a task, and a positional parse would then read the rate
 /// as the ETA and show a two-hour estimate for a job about to finish.
 pub fn parse_running(line: &str) -> Option<Progress> {
-    if !line.contains("[Chunky] Task running") {
+    if !by_a_generator(line, "Task running") {
         return None;
     }
     Some(Progress {
@@ -56,12 +57,58 @@ pub fn parse_running(line: &str) -> Option<Progress> {
 
 /// Parse a `Task finished` line into chunks processed and total time.
 pub fn parse_finished(line: &str) -> Option<(u64, Duration)> {
-    if !line.contains("[Chunky] Task finished") {
+    if !by_a_generator(line, "Task finished") {
         return None;
     }
     let processed = count(field(line, "Processed:")?)?;
     let total = parse_clock(field(line, "Total time:")?.trim())?;
     Some((processed, total))
+}
+
+fn by_a_generator(line: &str, what: &str) -> bool {
+    ["[Chunky] ", "[Pumpkin] "].iter().any(|g| {
+        line.split_once(g).is_some_and(|(_, rest)| rest.starts_with(what))
+    })
+}
+
+impl Progress {
+    /// Where `done` of `total` chunks after `elapsed` puts a run.
+    pub fn of(done: usize, total: usize, elapsed: Duration) -> Self {
+        let rate = done as f32 / elapsed.as_secs_f32().max(1e-3);
+        let left = (total - done) as f32 / rate.max(1e-3);
+        Self {
+            processed: done as u64,
+            percent: 100.0 * done as f32 / total as f32,
+            eta: Some(Duration::from_secs_f32(left)),
+            cps: Some(rate),
+            current: None,
+        }
+    }
+
+    /// As the log line [`parse_running`] reads.
+    pub fn line(&self) -> String {
+        format!(
+            "[Pumpkin] Task running for minecraft:overworld. Processed: {} chunks ({:.2}%), ETA: {}, Rate: {:.1} cps",
+            self.processed,
+            self.percent,
+            clock(self.eta.unwrap_or_default()),
+            self.cps.unwrap_or_default(),
+        )
+    }
+}
+
+/// The line [`parse_finished`] reads.
+pub fn finished_line(chunks: usize, took: Duration) -> String {
+    format!(
+        "[Pumpkin] Task finished for minecraft:overworld. Processed: {chunks} chunks (100.00%), Total time: {}",
+        clock(took)
+    )
+}
+
+/// The inverse of [`parse_clock`].
+fn clock(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
 /// The leading number of `" 1033 chunks (4.53%)"`. The field carries the unit
@@ -104,6 +151,8 @@ pub struct Task {
     pub shape: String,
     pub pattern: String,
     pub chunks: u64,
+    /// Made by `--pumpkin` rather than by Minecraft's own server.
+    pub pumpkin: bool,
 }
 
 impl Task {
@@ -118,10 +167,17 @@ impl Task {
     }
 }
 
-/// Read `<outdir>/config/chunky/tasks/minecraft/overworld.properties`.
+/// Where `--pumpkin` records what it was asked for. It also marks the world as
+/// one the real server must not be let loose on.
+pub const PUMPKIN_TASK: &str = "pumpkin.properties";
+
+/// Read [`PUMPKIN_TASK`], or else
+/// `<outdir>/config/chunky/tasks/minecraft/overworld.properties`.
 pub fn read_task(outdir: &Path) -> Option<Task> {
-    let path = outdir.join("config/chunky/tasks/minecraft/overworld.properties");
-    let text = std::fs::read_to_string(path).ok()?;
+    let read = |file: &str| std::fs::read_to_string(outdir.join(file)).ok();
+    let own = read(PUMPKIN_TASK);
+    let pumpkin = own.is_some();
+    let text = own.or_else(|| read("config/chunky/tasks/minecraft/overworld.properties"))?;
     let get = |k: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
@@ -138,6 +194,7 @@ pub fn read_task(outdir: &Path) -> Option<Task> {
         shape: get("shape").unwrap_or("square").to_string(),
         pattern: get("pattern").unwrap_or("region").to_string(),
         chunks: get("chunks").and_then(|v| v.parse().ok()).unwrap_or(0),
+        pumpkin,
     })
 }
 
@@ -148,6 +205,8 @@ pub struct Request {
     pub radius: u32,
     pub center: Option<[i32; 2]>,
     pub shape: String,
+    /// Generate with Pumpkin instead of Minecraft's server. Squares only.
+    pub pumpkin: bool,
     pub outdir: PathBuf,
 }
 
@@ -158,9 +217,13 @@ impl Request {
         if let Some([x, z]) = self.center {
             args.push(format!("--center={x},{z}").into());
         }
-        args.push(format!("--shape={}", self.shape).into());
-        if accept_eula {
-            args.push("--accept-eula".into());
+        if self.pumpkin {
+            args.push("--pumpkin".into());
+        } else {
+            args.push(format!("--shape={}", self.shape).into());
+            if accept_eula {
+                args.push("--accept-eula".into());
+            }
         }
         // The seed is free text, and may start with a dash.
         args.push("--".into());
@@ -220,6 +283,8 @@ pub struct Run {
     pub note: String,
     /// Asked to stop, which takes a while and has to stay on screen while it does.
     stopping: bool,
+    /// Whether there is a server to talk about.
+    pumpkin: bool,
     pub started: Instant,
 }
 
@@ -275,8 +340,9 @@ impl Run {
             outdir: req.outdir.clone(),
             progress: None,
             finished: None,
-            note: "starting the server…".into(),
+            note: if req.pumpkin { "generating…" } else { "starting the server…" }.into(),
             stopping: false,
+            pumpkin: req.pumpkin,
             started: Instant::now(),
         })
     }
@@ -301,7 +367,7 @@ impl Run {
                 "generating"
             } else if let Some(f) = parse_finished(&line) {
                 self.finished = Some(f);
-                "done — stopping the server"
+                if self.pumpkin { "done" } else { "done — stopping the server" }
             } else if self.progress.is_none()
                 && (line.contains("For help, type") || line.contains("Done ("))
             {
@@ -322,7 +388,12 @@ impl Run {
     /// command would leave the server running with nobody to stop it.
     pub fn stop(&mut self) {
         self.stopping = true;
-        self.note = "stopping the server…".into();
+        self.note = if self.pumpkin {
+            "stopping after the current band…"
+        } else {
+            "stopping the server…"
+        }
+        .into();
         if let Some(stdin) = self.child.stdin.as_mut() {
             let _ = writeln!(stdin, "{}", crate::server::STOP).and_then(|()| stdin.flush());
         }
@@ -428,6 +499,7 @@ mod tests {
             radius: 1024,
             center: Some([-3600, 2100]),
             shape: "circle".into(),
+            pumpkin: false,
             outdir: r"C:\Users\Jan Novák\worlds\new world".into(),
         };
         let argv = std::iter::once("mcrender".into()).chain(req.args(true));
@@ -441,8 +513,24 @@ mod tests {
         assert_eq!(center.as_deref(), Some("-3600,2100"));
         assert_eq!(outdir.as_deref(), Some(req.outdir.as_path()));
         assert!(accept_eula);
+        // Neither a shape nor an answer about the EULA goes to Pumpkin, which
+        // has no use for them and refuses the first.
+        let quick = Request { pumpkin: true, ..req.clone() };
+        let argv = std::iter::once("mcrender".into()).chain(quick.args(true));
+        let cli = crate::Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(cli.cmd, Some(crate::Cmd::Pregen { pumpkin: true, accept_eula: false, .. })));
         // Never on its own account.
         assert!(!req.args(false).iter().any(|a| a == "--accept-eula"));
+    }
+
+    #[test]
+    fn pumpkins_progress_reads_back_like_chunkys() {
+        let p = Progress::of(1500, 6000, Duration::from_secs(3));
+        assert_eq!(parse_running(&p.line()), Some(p));
+        assert_eq!((p.percent, p.eta), (25.0, Some(Duration::from_secs(9))));
+        let took = Duration::from_secs(3725);
+        assert_eq!(parse_finished(&finished_line(6000, took)), Some((6000, took)));
+        assert!(parse_running(&finished_line(6000, took)).is_none());
     }
 
     /// Java on a Czech Windows writes its log in code page 1250, and a line can

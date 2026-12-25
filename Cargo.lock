@@ -2186,6 +2186,7 @@ name = "mcpumpkin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mcanvil",
  "mcassets",
  "mcbake",
  "pumpkin-config",

@@ -18,6 +18,9 @@
 //! block, because the estimator yields a height and nothing above it.
 
 mod portal;
+mod save;
+
+pub use save::seed_from_text;
 
 use mcassets::Assets;
 use mcbake::{horizon::HorizonField, MapData, VoxelGrid, BIOME_CELL};
@@ -106,6 +109,63 @@ impl World {
             .collect()
     }
 
+    /// One chunk with everything but the features that spill over its borders.
+    fn terrain(&self, cx: i32, cz: i32) -> Chunk {
+        // Radius 1 because the surface stage reads its neighbours' biomes.
+        generate_single_chunk_with_radius(&self.gen, &portal::Portal, cx, cz, StagedChunkEnum::Carvers, 1)
+    }
+
+    /// Run the features of every chunk from `lo` to `hi` inclusive.
+    ///
+    /// `chunks` is a row-major grid whose first chunk is `grid.0` and which is
+    /// `grid.1` wide. It has to hold the range and one ring around it.
+    fn features(
+        &self,
+        chunks: &mut [Option<Chunk>],
+        grid: ([i32; 2], usize),
+        lo: [i32; 2],
+        hi: [i32; 2],
+        progress: &dyn Fn(f32),
+    ) {
+        let at = |cx: i32, cz: i32| (cz - grid.0[1]) as usize * grid.1 + (cx - grid.0[0]) as usize;
+        // Nine phases on a 3x3 lattice: centres in one phase are three chunks
+        // apart, so their neighbourhoods never overlap and can run in parallel.
+        let lighting = LightingEngineConfig::Default;
+        let total = ((hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1)) as f32;
+        let mut done = 0usize;
+        for phase in 0..9 {
+            let (px, pz) = (phase % 3, phase / 3);
+            let mut caches: Vec<Cache> = Vec::new();
+            for cz in lo[1]..=hi[1] {
+                for cx in lo[0]..=hi[0] {
+                    if cx.rem_euclid(3) != px || cz.rem_euclid(3) != pz {
+                        continue;
+                    }
+                    let mut cache = Cache::new(cx - 1, cz - 1, 3);
+                    // Pumpkin indexes a cache x-major: dx * size + dz.
+                    for dx in -1..=1 {
+                        for dz in -1..=1 {
+                            cache.chunks.push(chunks[at(cx + dx, cz + dz)].take().expect("chunk taken twice"));
+                        }
+                    }
+                    caches.push(cache);
+                }
+            }
+            caches.par_iter_mut().for_each(|c| {
+                assert!(c.advance(StagedChunkEnum::Features, &self.gen, &portal::Portal, &lighting));
+            });
+            done += caches.len();
+            for cache in caches {
+                let (x0, z0) = (cache.x, cache.z);
+                for (i, c) in cache.chunks.into_iter().enumerate() {
+                    let (dx, dz) = ((i / 3) as i32, (i % 3) as i32);
+                    chunks[at(x0 + dx, z0 + dz)] = Some(c);
+                }
+            }
+            progress(done as f32 / total);
+        }
+    }
+
     /// Generate the window `center ± extent/2` and bake it.
     ///
     /// Features need their neighbours: a tree rooted in one chunk puts leaves in
@@ -134,15 +194,13 @@ impl World {
         let gh = (c1[1] - c0[1] + 1 + 2 * APRON) as usize;
         let at = |cx: i32, cz: i32| (cz - g0[1]) as usize * gw + (cx - g0[0]) as usize;
 
-        let portal = portal::Portal;
         let done = AtomicUsize::new(0);
         let total = gw * gh;
         let mut chunks: Vec<Option<Chunk>> = (0..total)
             .into_par_iter()
             .map(|i| {
                 let (cx, cz) = (g0[0] + (i % gw) as i32, g0[1] + (i / gw) as i32);
-                // Radius 1 because the surface stage reads its neighbours' biomes.
-                let c = generate_single_chunk_with_radius(&self.gen, &portal, cx, cz, StagedChunkEnum::Carvers, 1);
+                let c = self.terrain(cx, cz);
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if n.is_multiple_of(64) {
                     progress("terrain", n as f32 / total as f32);
@@ -151,42 +209,13 @@ impl World {
             })
             .collect();
 
-        // Nine phases on a 3x3 lattice: centres in one phase are three chunks
-        // apart, so their neighbourhoods never overlap and can run in parallel.
-        let lighting = LightingEngineConfig::Default;
-        let mut featured = 0usize;
-        let feature_total = ((gw - 2) * (gh - 2)) as f32;
-        for phase in 0..9 {
-            let (px, pz) = (phase % 3, phase / 3);
-            let mut caches: Vec<Cache> = Vec::new();
-            for cz in (c0[1] - 1)..=(c1[1] + 1) {
-                for cx in (c0[0] - 1)..=(c1[0] + 1) {
-                    if cx.rem_euclid(3) != px || cz.rem_euclid(3) != pz {
-                        continue;
-                    }
-                    let mut cache = Cache::new(cx - 1, cz - 1, 3);
-                    // Pumpkin indexes a cache x-major: dx * size + dz.
-                    for dx in -1..=1 {
-                        for dz in -1..=1 {
-                            cache.chunks.push(chunks[at(cx + dx, cz + dz)].take().expect("chunk taken twice"));
-                        }
-                    }
-                    caches.push(cache);
-                }
-            }
-            caches.par_iter_mut().for_each(|c| {
-                assert!(c.advance(StagedChunkEnum::Features, &self.gen, &portal, &lighting));
-            });
-            featured += caches.len();
-            for cache in caches {
-                let (x0, z0) = (cache.x, cache.z);
-                for (i, c) in cache.chunks.into_iter().enumerate() {
-                    let (dx, dz) = ((i / 3) as i32, (i % 3) as i32);
-                    chunks[at(x0 + dx, z0 + dz)] = Some(c);
-                }
-            }
-            progress("features", featured as f32 / feature_total);
-        }
+        self.features(
+            &mut chunks,
+            (g0, gw),
+            [c0[0] - 1, c0[1] - 1],
+            [c1[0] + 1, c1[1] + 1],
+            &|f| progress("features", f),
+        );
 
         let table = StateTable::new(assets);
         let mut data = vec![0u16; dims[0] as usize * dims[1] as usize * dims[2] as usize];
@@ -396,6 +425,14 @@ fn median(v: &mut [f32]) -> f32 {
     v[v.len() / 2]
 }
 
+/// A state's properties by name, as a save spells them.
+fn properties(id: BlockStateId) -> HashMap<String, String> {
+    Block::from_state_id(id)
+        .properties(id)
+        .map(|p| p.to_props().into_iter().map(|p| (p.key().to_str().to_string(), p.value_str().to_string())).collect())
+        .unwrap_or_default()
+}
+
 /// Block state id to material id, resolved once for every state Pumpkin knows.
 /// A few tens of thousands of entries, against hundreds of millions of lookups.
 struct StateTable(Vec<u16>);
@@ -406,12 +443,7 @@ impl StateTable {
             .into_par_iter()
             .map(|raw| {
                 let Some(id) = BlockStateId::new(raw) else { return mcassets::AIR };
-                let block = Block::from_state_id(id);
-                let props: HashMap<String, String> = block
-                    .properties(id)
-                    .map(|p| p.to_props().into_iter().map(|p| (p.key().to_str().to_string(), p.value_str().to_string())).collect())
-                    .unwrap_or_default();
-                assets.material_for(block.name, &props)
+                assets.material_for(Block::from_state_id(id).name, &properties(id))
             })
             .collect();
         Self(table)

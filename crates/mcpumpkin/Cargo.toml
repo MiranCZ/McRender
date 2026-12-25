@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+mcanvil.workspace = true
 mcassets.workspace = true
 mcbake.workspace = true
 rayon.workspace = true

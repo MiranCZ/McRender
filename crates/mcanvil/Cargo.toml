@@ -1,6 +1,6 @@
 [package]
 name = "mcanvil"
-description = "Reads Minecraft region files and save layouts"
+description = "Reads and writes Minecraft region files and save layouts"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

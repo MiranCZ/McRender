@@ -98,10 +98,10 @@ The image keeps improving for as long as you hold still.
 ## Layout
 
 ```
-crates/mcanvil/   region reader: bit unpacking, save layout probing
+crates/mcanvil/   region reader and writer: bit packing, save layout probing
 crates/mcassets/  client jar lookup, PNG decode, atlas pages, material compiler
 crates/mcbake/    .mca + materials -> sparse shell volume + biome tint grid
-crates/mcpumpkin/ in-memory worldgen via Pumpkin, for `scenic`: window + estimated horizon
+crates/mcpumpkin/ worldgen via Pumpkin: in memory for `scenic`, to disk for `pregen --pumpkin`
 crates/mcrender/  wgpu app: launcher, renderer, knobs, presets, export; owns the CLI
 shaders/          *.wgsl, composed by naga_oil, hot-reloaded
 scripts/          recon.py; pregen.sh, a shortcut for `mcrender pregen`
@@ -115,8 +115,8 @@ generated world skip themselves when there is none.
 
 ## Licence
 
-GPL-3.0-only; see [LICENSE](LICENSE). World generation in `scenic` comes from
-[Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), which is GPL-3.0 too.
+GPL-3.0-only; see [LICENSE](LICENSE). World generation in `scenic`
+and `pregen --pumpkin` comes from [Pumpkin](https://github.com/Pumpkin-MC/Pumpkin), which is GPL-3.0 too.
 
 **Not an official Minecraft product. Not approved by or associated with Mojang or
 Microsoft.** No game files are part of this repository, and it does not

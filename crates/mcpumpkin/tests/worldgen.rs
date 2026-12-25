@@ -95,3 +95,25 @@ fn stitching_closes_the_horizon_seam_and_leaves_the_distance_alone() {
     assert_eq!(field.height[0], plain.height[0]);
     assert_eq!(field.color[0], plain.color[0]);
 }
+
+/// `pregen --pumpkin` and `scenic` drive the generator differently -- bands kept
+/// in step against one square -- and must still make the same world, including
+/// where two bands meet. This one takes two.
+#[test]
+fn a_saved_world_bakes_to_the_window_generated_in_memory() {
+    let Some(a) = assets() else { return };
+    let root = std::env::temp_dir().join(format!("mcpumpkin-save-{}", std::process::id()));
+    let written =
+        World::new(SEED).save(&root, CENTER, 320, &|_| {}, &|| false).expect("generating");
+    assert_eq!(written, World::save_chunks(320));
+
+    let memory = window(&a, CENTER, 640);
+    let (disk, stats) = mcbake::bake_window(&root, CENTER, 640, (-64, 320), &a).expect("baking");
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!((stats.chunks_failed, stats.chunks_partial), (0, 0));
+    assert_eq!(disk.biomes, memory.biomes);
+    let differ = disk.data.iter().zip(&memory.data).filter(|(p, q)| p != q).count();
+    let share = differ as f64 / disk.data.len() as f64;
+    eprintln!("{differ} voxels differ ({:.4}%)", share * 100.0);
+    assert!(share < 0.001, "{:.3}% of the voxels differ", share * 100.0);
+}

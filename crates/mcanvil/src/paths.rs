@@ -14,7 +14,7 @@ pub enum Dimension {
 }
 
 impl Dimension {
-    fn modern(self) -> &'static str {
+    pub(crate) fn modern(self) -> &'static str {
         match self {
             Dimension::Overworld => "dimensions/minecraft/overworld",
             Dimension::Nether => "dimensions/minecraft/the_nether",
