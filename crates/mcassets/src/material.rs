@@ -214,7 +214,7 @@ fn gated_emission(block: &str, state: &StateKey) -> Option<u8> {
         "end_rod" => Some(235),
         "glow_lichen" => Some(60),
         "amethyst_cluster" => Some(90),
-        "large_amethyst_bud" => Some(60),
+        "large_amethyst_bud" | "ice_crystal" => Some(60),
         "medium_amethyst_bud" => Some(40),
         "small_amethyst_bud" => Some(25),
         "sculk_sensor" | "calibrated_sculk_sensor" => Some(30),
@@ -246,7 +246,7 @@ fn pbr(block: &str, state: &StateKey) -> (u8, u8, u8, u8) {
     // name must sit above every substring that also matches it.
     let rules: &[(&[&str], (u8, u8, u8, u8))] = &[
         (&["water"], (10, 0, 5, 0)),
-        (&["ice", "packed_ice", "blue_ice"], (30, 0, 18, 0)),
+        (&["ice", "packed_ice", "blue_ice", "icicle"], (30, 0, 18, 0)),
         (&["glass"], (12, 0, 20, 0)),
         (&["crying_obsidian"], (70, 0, 25, 90)),
         (&["obsidian"], (60, 0, 25, 0)),

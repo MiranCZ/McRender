@@ -20,10 +20,10 @@ mcpumpkin = { path = "crates/mcpumpkin" }
 # Worldgen for `scenic`, used as a library: chunks go straight into the bake and
 # never touch the disk. Pinned to a revision because the crates are unpublished
 # and their internals move; bump deliberately and re-run the `mcpumpkin` tests.
-pumpkin-world = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
-pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
-pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
-pumpkin-config = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
+pumpkin-world = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "07c5eb107981e8d8128d55bffa96ed9d1b480b6d" }
+pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "07c5eb107981e8d8128d55bffa96ed9d1b480b6d" }
+pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "07c5eb107981e8d8128d55bffa96ed9d1b480b6d" }
+pumpkin-config = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "07c5eb107981e8d8128d55bffa96ed9d1b480b6d" }
 
 # Pinned to 29: egui-wgpu 0.35 declares wgpu ^29.0, and the knobs UI outranks
 # wgpu 30's procedural-AABB hardware-RT path.

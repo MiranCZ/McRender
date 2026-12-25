@@ -543,8 +543,8 @@ marcher to descend over everything under it.
 `wgpu` is pinned to **29.0.4**, not 30: `egui-wgpu` 0.35.0 declares `wgpu ^29.0`,
 and the knobs UI matters more here than wgpu 30's procedural-AABB hardware-RT
 path. `naga_oil` is pinned to **0.22.0** for the same reason — 0.23 moved to
-`naga ^30` and will not resolve. Minecraft is pinned to **26.2**. Pumpkin's crates
+`naga ^30` and will not resolve. Minecraft is pinned to **26.4.1**. Pumpkin's crates
 are unpublished and are pinned to a git revision in the workspace `Cargo.toml`;
 bump it deliberately, run `cargo test -p mcpumpkin` and re-run `scenic` on a
-known seed to compare. The current revision is the last with worldgen changes
-before Pumpkin moved to Minecraft 26.4, which is further from the 26.2 assets.
+known seed to compare. The current revision targets the same Minecraft version as
+the assets, so every block it places has a model.

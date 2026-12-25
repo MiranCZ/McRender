@@ -66,7 +66,7 @@ Known approximations, all measured:
   per-biome stand-in block, such as leaves over forest or sand over desert. About 2.5% of coastal columns come
   back near y=0 and render as water instead of beach.
 - **Not vanilla.** Pumpkin aims for parity but is a separate implementation,
-  targeting MC 26.3 while the assets here are 26.2. Its block-survival rules are
+  targeting MC 26.4.1 like the assets here. Its block-survival rules are
   replaced by a reduced set in `crates/mcpumpkin/src/portal.rs`; the real ones
   live in Pumpkin's server crate.
 
@@ -78,21 +78,21 @@ The renderer needs Minecraft's own textures, models and biome definitions.
 cargo run --release -p mcrender -- assets
 ```
 
-This finds the Minecraft 26.2 client jar that your launcher installed, unpacks the
-~5,300 files that matter into `assets/generated/`, and compiles them into one flat
+This finds the Minecraft 26.4.1 client jar that your launcher installed, unpacks the
+~5,800 files that matter into `assets/generated/`, and compiles them into one flat
 material table. Every other command does this automatically and reuses the unpacked
 files, so the jar is only read once. Nothing is downloaded, and
 `assets/generated/` is gitignored.
 
-The jar is looked for where the official launcher, Prism Launcher and MultiMC keep
-it. If yours is elsewhere, name it once with `--client-jar`, set
+The jar is looked for where the official launcher, Prism Launcher, MultiMC and the
+Modrinth app keep it. If yours is elsewhere, name it once with `--client-jar`, set
 `MCRENDER_CLIENT_JAR`, or drop the jar on the launcher window. It is checked by the
 version written inside it, so another version or a server jar is refused.
 
-Roughly what comes out for 26.2: 1269 sprites (696 solid / 517 cutout / 57
+Roughly what comes out for 26.4.1: 1322 sprites (717 solid / 534 cutout / 71
 translucent, 54 animated strips), one 4096x4096 atlas page with 7 mip levels,
-66 biomes, and 1198 blockstates resolving through 15396 states to 5870 distinct
-materials. 102 of those blockstates are `multipart`, which ships no state list at
+68 biomes, and 1313 blockstates resolving through 18126 states to 14707 distinct
+materials. 109 of those blockstates are `multipart`, which ships no state list at
 all; the states are rebuilt from the `when` predicates and each one is the union
 of every case that holds. See `docs/FORMAT-26.2.md`.
 
@@ -318,11 +318,12 @@ mcrender pregen [options] <seed> <radius-in-blocks> [outdir]
 The world goes to `worlds/w<seed>` unless you name a directory.
 `scripts/pregen.sh` still works and takes the same arguments; it only calls this.
 
-This needs **Java 25 or newer**, because Minecraft 26.2 declares
+This needs **Java 25 or newer**, because Minecraft 26.4.1 declares
 `javaVersion.majorVersion: 25`, and `curl`, which Windows 10 and later include.
 Nothing else in McRender needs either. Java is looked for in `JAVA_HOME`, on the
-`PATH`, in the usual install folders, and among the runtimes the Minecraft launcher
-and Prism download for the game itself, so having played 26.2 is normally enough.
+`PATH`, in the usual install folders, and among the runtimes the Minecraft launcher,
+Prism and the Modrinth app download for the game itself, so having played 26.4.1 is
+normally enough.
 
 It asks you to accept the Minecraft EULA, downloads the pinned Minecraft server jar,
 which Mojang offers to everyone, from Mojang's CDN (verifying its SHA-1), installs
@@ -345,11 +346,11 @@ which can take a minute: killing it could tear a region file.
 To re-measure the asset formats after a Minecraft version bump:
 
 ```
-# regenerates docs/FORMAT-26.2.md's numbers
-scripts/recon.py worlds/alpha ~/.minecraft/versions/26.2/26.2.jar
+# measures what docs/FORMAT-26.2.md records
+scripts/recon.py worlds/alpha ~/.minecraft/versions/26.4.1/26.4.1.jar
 ```
 
-On Windows that is `py scripts\recon.py worlds\alpha %APPDATA%\.minecraft\versions\26.2\26.2.jar`
+On Windows that is `py scripts\recon.py worlds\alpha %APPDATA%\.minecraft\versions\26.4.1\26.4.1.jar`
 in a Command Prompt. Where an example here ends a line with `\`, write it as one line.
 
 ## Headless capture

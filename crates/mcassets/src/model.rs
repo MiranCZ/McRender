@@ -80,11 +80,27 @@ pub struct Variant {
     pub x: i32,
     #[serde(default)]
     pub y: i32,
+    /// New in 26.3. Only a standing icicle uses it, to turn the hanging one over.
+    #[serde(default)]
+    pub z: i32,
     /// Keep the texture aligned to the world rather than turning it with the
     /// model. Set by every stair, wall, fence, gate and button, and by the
     /// mushroom blocks, where it is what puts the skin on the outward faces.
     #[serde(default)]
     pub uvlock: bool,
+}
+
+/// A blockstate's rotation in degrees about each axis, applied in the order x, y, z.
+type Turn = [i32; 3];
+
+fn quarters(deg: i32) -> i32 {
+    deg.rem_euclid(360) / 90
+}
+
+impl Variant {
+    fn turn(&self) -> Turn {
+        [self.x, self.y, self.z]
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -434,41 +450,48 @@ fn resolve_var<'a>(
 // Rotation
 // ---------------------------------------------------------------------------
 
-/// Rotate a direction index by the blockstate's `x` then `y` degrees.
+/// Rotate a direction index by the blockstate's `x`, then `y`, then `z` degrees.
 ///
 /// The order is load-bearing and is settled by the jar, not by convention:
 /// `cube_column_horizontal` puts `#end` on up/down, and `oak_log` selects
 /// `axis=x` with `{x: 90, y: 90}`. Rotating Y first leaves the grain on the Z
 /// faces; rotating X first lands it on X, which is what the block looks like in
 /// game. So X is applied first.
-pub fn rotate_dir(dir: usize, x_deg: i32, y_deg: i32) -> usize {
+pub fn rotate_dir(dir: usize, turn: Turn) -> usize {
     let mut n = NORMALS[dir];
-    for _ in 0..(x_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[0]) {
         // -90 degrees about +X: up -> north.
         n = [n[0], n[2], -n[1]];
     }
-    for _ in 0..(y_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[1]) {
         // -90 degrees about +Y: north -> east.
         n = [-n[2], n[1], n[0]];
+    }
+    for _ in 0..quarters(turn[2]) {
+        // -90 degrees about +Z: up -> east.
+        n = [n[1], -n[0], n[2]];
     }
     NORMALS.iter().position(|&m| m == n).unwrap_or(dir)
 }
 
 /// Rotate a point, given in sixteenths, about the block centre.
-fn rotate_point(p: [f32; 3], x_deg: i32, y_deg: i32) -> [f32; 3] {
+fn rotate_point(p: [f32; 3], turn: Turn) -> [f32; 3] {
     let mut p = p;
-    for _ in 0..(x_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[0]) {
         p = [p[0], p[2], 16.0 - p[1]];
     }
-    for _ in 0..(y_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[1]) {
         p = [16.0 - p[2], p[1], p[0]];
+    }
+    for _ in 0..quarters(turn[2]) {
+        p = [p[1], 16.0 - p[0], p[2]];
     }
     p
 }
 
 /// The blockstate rotation as a matrix, built from the very same quarter turns
 /// [`rotate_dir`] and [`rotate_box`] step through, so the three cannot disagree.
-fn blockstate_mat(x_deg: i32, y_deg: i32) -> [[f32; 3]; 3] {
+fn blockstate_mat(turn: Turn) -> [[f32; 3]; 3] {
     // Columns are the images of the basis vectors, which is what the two
     // primitive steps are written in terms of.
     let mut m = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -476,11 +499,14 @@ fn blockstate_mat(x_deg: i32, y_deg: i32) -> [[f32; 3]; 3] {
         let cols: [[f32; 3]; 3] = std::array::from_fn(|c| f([m[0][c], m[1][c], m[2][c]]));
         m = std::array::from_fn(|r| std::array::from_fn(|c| cols[c][r]));
     };
-    for _ in 0..(x_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[0]) {
         spin(&|v: [f32; 3]| [v[0], v[2], -v[1]]);
     }
-    for _ in 0..(y_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[1]) {
         spin(&|v: [f32; 3]| [-v[2], v[1], v[0]]);
+    }
+    for _ in 0..quarters(turn[2]) {
+        spin(&|v: [f32; 3]| [v[1], -v[0], v[2]]);
     }
     m
 }
@@ -570,11 +596,11 @@ impl Rot {
     /// Conjugation rather than composition: the element box is rotated too, so
     /// what is wanted is the same turn expressed in the rotated frame,
     /// `R_bs * A * R_bs^T`.
-    fn turned(&self, x_deg: i32, y_deg: i32) -> Self {
-        let r = blockstate_mat(x_deg, y_deg);
+    fn turned(&self, turn: Turn) -> Self {
+        let r = blockstate_mat(turn);
         Self {
             a: mat_mul(&r, &mat_mul(&self.a, &mat_t(&r))),
-            origin: rotate_point(self.origin, x_deg, y_deg),
+            origin: rotate_point(self.origin, turn),
         }
     }
 
@@ -586,7 +612,7 @@ impl Rot {
 }
 
 /// Rotate an axis-aligned box, given in sixteenths, by the same convention.
-fn rotate_box(b: [f32; 6], x_deg: i32, y_deg: i32) -> [f32; 6] {
+fn rotate_box(b: [f32; 6], turn: Turn) -> [f32; 6] {
     let (mut lo, mut hi) = ([b[0], b[1], b[2]], [b[3], b[4], b[5]]);
     let mut spin = |f: &dyn Fn([f32; 3]) -> [f32; 3]| {
         let (a, c) = (f(lo), f(hi));
@@ -594,11 +620,14 @@ fn rotate_box(b: [f32; 6], x_deg: i32, y_deg: i32) -> [f32; 6] {
         hi = [a[0].max(c[0]), a[1].max(c[1]), a[2].max(c[2])];
     };
     // Rotation is about the block centre, which is 8 in model units.
-    for _ in 0..(x_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[0]) {
         spin(&|p: [f32; 3]| [p[0], p[2], 16.0 - p[1]]);
     }
-    for _ in 0..(y_deg.rem_euclid(360) / 90) {
+    for _ in 0..quarters(turn[1]) {
         spin(&|p: [f32; 3]| [16.0 - p[2], p[1], p[0]]);
+    }
+    for _ in 0..quarters(turn[2]) {
+        spin(&|p: [f32; 3]| [p[1], 16.0 - p[0], p[2]]);
     }
     [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
 }
@@ -639,11 +668,11 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// is a signed permutation. It is always a pure quarter turn, never a mirror,
 /// because all six frames have the same handedness against their normal --
 /// `every_face_frame_has_the_same_handedness` is what holds that.
-fn frame_turn(dir: usize, x_deg: i32, y_deg: i32) -> u8 {
-    let r = blockstate_mat(x_deg, y_deg);
+fn frame_turn(dir: usize, turn: Turn) -> u8 {
+    let r = blockstate_mat(turn);
     let (s, _) = FACE_FRAME[dir];
     let rs = mat_apply(&r, s);
-    let (ds, dt) = FACE_FRAME[rotate_dir(dir, x_deg, y_deg)];
+    let (ds, dt) = FACE_FRAME[rotate_dir(dir, turn)];
 
     // The carried `s` axis, in the destination frame's components. Its `t` is
     // then fixed, because both frames sit the same way round against the normal.
@@ -789,14 +818,13 @@ impl ModelSet {
             for el in &elements {
                 let b = rotate_box(
                     [el.from[0], el.from[1], el.from[2], el.to[0], el.to[1], el.to[2]],
-                    v.x,
-                    v.y,
+                    v.turn(),
                 );
                 let mut e = ResolvedElement {
                     from: [b[0], b[1], b[2]],
                     to: [b[3], b[4], b[5]],
                     faces: Default::default(),
-                    rot: el.rotation.as_ref().and_then(Rot::build).map(|r| r.turned(v.x, v.y)),
+                    rot: el.rotation.as_ref().and_then(Rot::build).map(|r| r.turned(v.turn())),
                 };
 
                 for (i, d) in DIRS.iter().enumerate() {
@@ -805,9 +833,9 @@ impl ModelSet {
                     let Some((sprite, forced)) = resolve_var(&textures, &var) else { continue };
                     let carried = match v.uvlock {
                         true => 0,
-                        false => frame_turn(i, v.x, v.y),
+                        false => frame_turn(i, v.turn()),
                     };
-                    e.faces[rotate_dir(i, v.x, v.y)] = Some(FaceTex {
+                    e.faces[rotate_dir(i, v.turn())] = Some(FaceTex {
                         sprite,
                         tinted: f.tintindex.is_some_and(|t| t >= 0),
                         uv_rot: (((f.rotation.rem_euclid(360)) / 90) as u8 + carried) % 4,
@@ -885,34 +913,60 @@ mod tests {
 
     #[test]
     fn y_rotation_turns_north_towards_east() {
-        assert_eq!(rotate_dir(NORTH, 0, 90), EAST);
-        assert_eq!(rotate_dir(EAST, 0, 90), SOUTH);
-        assert_eq!(rotate_dir(UP, 0, 90), UP);
-        assert_eq!(rotate_dir(NORTH, 0, 180), SOUTH);
+        assert_eq!(rotate_dir(NORTH, [0, 90, 0]), EAST);
+        assert_eq!(rotate_dir(EAST, [0, 90, 0]), SOUTH);
+        assert_eq!(rotate_dir(UP, [0, 90, 0]), UP);
+        assert_eq!(rotate_dir(NORTH, [0, 180, 0]), SOUTH);
     }
 
     #[test]
     fn x_rotation_tips_the_top_face_north() {
-        assert_eq!(rotate_dir(UP, 90, 0), NORTH);
-        assert_eq!(rotate_dir(UP, 180, 0), DOWN);
-        assert_eq!(rotate_dir(NORTH, 180, 0), SOUTH);
+        assert_eq!(rotate_dir(UP, [90, 0, 0]), NORTH);
+        assert_eq!(rotate_dir(UP, [180, 0, 0]), DOWN);
+        assert_eq!(rotate_dir(NORTH, [180, 0, 0]), SOUTH);
     }
 
     /// `oak_log` picks `axis=x` with `{x: 90, y: 90}` on a model whose end grain
     /// starts on up/down. Only X-before-Y puts the grain on the X faces.
     #[test]
     fn log_axis_x_puts_end_grain_on_the_x_faces() {
-        assert_eq!(rotate_dir(UP, 90, 90), EAST);
-        assert_eq!(rotate_dir(DOWN, 90, 90), WEST);
+        assert_eq!(rotate_dir(UP, [90, 90, 0]), EAST);
+        assert_eq!(rotate_dir(DOWN, [90, 90, 0]), WEST);
         // axis=z is x:90 alone, and lands the grain on the Z faces.
-        assert_eq!(rotate_dir(UP, 90, 0), NORTH);
-        assert_eq!(rotate_dir(DOWN, 90, 0), SOUTH);
+        assert_eq!(rotate_dir(UP, [90, 0, 0]), NORTH);
+        assert_eq!(rotate_dir(DOWN, [90, 0, 0]), SOUTH);
+    }
+
+    /// Vanilla composes z after y after x. The four ways of turning a cell agree
+    /// with each other for every combination, z included.
+    #[test]
+    fn z_rotation_comes_last_and_every_helper_agrees_on_it() {
+        assert_eq!(rotate_dir(UP, [0, 0, 180]), DOWN);
+        assert_eq!(rotate_dir(UP, [0, 0, 90]), EAST);
+        assert_eq!(rotate_dir(NORTH, [0, 90, 90]), DOWN);
+        for i in 0..64 {
+            let turn = [i % 4 * 90, i / 4 % 4 * 90, i / 16 * 90];
+            let m = blockstate_mat(turn);
+            for (d, n) in NORMALS.iter().enumerate() {
+                let n = n.map(|v| v as f32);
+                assert_eq!(NORMALS[rotate_dir(d, turn)].map(|v| v as f32), mat_apply(&m, n));
+                let p = rotate_point(n.map(|v| 8.0 + 8.0 * v), turn);
+                assert_eq!(p, mat_apply(&m, n).map(|v| 8.0 + 8.0 * v), "{turn:?}");
+                let b = rotate_box([p[0], p[1], p[2], p[0], p[1], p[2]], [0; 3]);
+                assert_eq!(b[..3], p);
+            }
+            let (lo, hi) = (rotate_point([1.0, 2.0, 3.0], turn), rotate_point([5.0, 7.0, 11.0], turn));
+            let b = rotate_box([1.0, 2.0, 3.0, 5.0, 7.0, 11.0], turn);
+            for a in 0..3 {
+                assert_eq!((b[a], b[a + 3]), (lo[a].min(hi[a]), lo[a].max(hi[a])), "{turn:?}");
+            }
+        }
     }
 
     #[test]
     fn rotating_a_bottom_slab_by_180_makes_it_a_top_slab() {
         let slab = [0.0, 0.0, 0.0, 16.0, 8.0, 16.0];
-        let r = rotate_box(slab, 180, 0);
+        let r = rotate_box(slab, [180, 0, 0]);
         assert_eq!(r, [0.0, 8.0, 0.0, 16.0, 16.0, 16.0]);
     }
 
@@ -1070,18 +1124,18 @@ mod tests {
     /// rotation, and all three have to agree or a turned model comes apart.
     #[test]
     fn a_blockstate_turn_carries_box_face_and_rotation_together() {
-        let m = blockstate_mat(0, 90);
+        let m = blockstate_mat([0, 90, 0]);
         // Same convention as rotate_dir: north goes to east.
         assert_eq!(
             mat_apply(&m, [0.0, 0.0, -1.0]).map(|v| v.round()),
             [1.0, 0.0, 0.0]
         );
-        let b = rotate_box([0.0, 0.0, 0.0, 16.0, 8.0, 4.0], 0, 90);
+        let b = rotate_box([0.0, 0.0, 0.0, 16.0, 8.0, 4.0], [0, 90, 0]);
         assert_eq!(b, [12.0, 0.0, 0.0, 16.0, 8.0, 16.0]);
 
         // A quad turned 45 degrees about Y and then a further 90 by the
         // blockstate is the same as one turned 135 in the first place.
-        let a = rotation(r#"{"origin": [8, 8, 8], "axis": "y", "angle": 45}"#).turned(0, 90);
+        let a = rotation(r#"{"origin": [8, 8, 8], "axis": "y", "angle": 45}"#).turned([0, 90, 0]);
         let b = rotation(r#"{"origin": [8, 8, 8], "axis": "y", "angle": 45}"#);
         for i in 0..3 {
             for j in 0..3 {
@@ -1115,17 +1169,17 @@ mod tests {
     fn a_turned_model_carries_its_texture_round_with_it() {
         // An unturned model needs no correction anywhere.
         for dir in 0..6 {
-            assert_eq!(frame_turn(dir, 0, 0), 0, "dir {dir}");
+            assert_eq!(frame_turn(dir, [0, 0, 0]), 0, "dir {dir}");
         }
         // A quarter turn about Y takes the top face's texture with it, and the
         // bottom face's the other way, because down's `t` runs against up's.
-        assert_eq!(frame_turn(1, 0, 90), 1);
-        assert_eq!(frame_turn(0, 0, 90), 3);
-        assert_eq!(frame_turn(1, 0, 180), 2);
+        assert_eq!(frame_turn(1, [0, 90, 0]), 1);
+        assert_eq!(frame_turn(0, [0, 90, 0]), 3);
+        assert_eq!(frame_turn(1, [0, 180, 0]), 2);
         // A side face turned about Y lands on another side face upright.
-        assert_eq!(frame_turn(2, 0, 90), 0);
+        assert_eq!(frame_turn(2, [0, 90, 0]), 0);
         // Four quarter turns is no turn.
-        assert_eq!(frame_turn(1, 0, 360), 0);
+        assert_eq!(frame_turn(1, [0, 360, 0]), 0);
     }
 
     /// A coincident second element is an overlay, not a second surface. This is

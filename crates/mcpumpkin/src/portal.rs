@@ -82,6 +82,7 @@ fn needs_dirt(name: &str) -> bool {
                 | "sweet_berry_bush"
                 | "bush"
                 | "firefly_bush"
+                | "red_shrub"
                 | "leaf_litter"
                 | "short_dry_grass"
                 | "tall_dry_grass"

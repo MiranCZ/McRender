@@ -211,19 +211,23 @@ fn save_dirs(var: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
         out.push(home.join(".var/app/com.mojang.Minecraft/.minecraft/saves"));
         launchers.push(home.join(".local/share/PrismLauncher/instances"));
         launchers.push(home.join(".local/share/multimc/instances"));
+        launchers.push(home.join(".local/share/ModrinthApp/profiles"));
+        launchers.push(home.join(".var/app/com.modrinth.ModrinthApp/data/ModrinthApp/profiles"));
     }
     if let Some(data) = var("APPDATA") {
         out.push(data.join(".minecraft/saves"));
         launchers.push(data.join("PrismLauncher/instances"));
+        launchers.push(data.join("ModrinthApp/profiles"));
     }
     // Launchers keep a game folder per instance, so the saves are one glob
     // deeper and there is no single path to name. Prism calls it `minecraft` or
-    // `.minecraft` depending on how old the instance is.
+    // `.minecraft` depending on how old the instance is; the Modrinth app has
+    // no such folder and puts the saves straight in the profile.
     for launcher in launchers {
         let Ok(entries) = std::fs::read_dir(launcher) else { continue };
         let mut instances: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .flat_map(|p| [p.join(".minecraft/saves"), p.join("minecraft/saves")])
+            .flat_map(|p| [".minecraft/saves", "minecraft/saves", "saves"].map(|s| p.join(s)))
             .collect();
         instances.sort();
         out.extend(instances);
@@ -366,11 +370,12 @@ mod tests {
         let official = dir.join(".minecraft/saves");
         let old = dir.join("PrismLauncher/instances/A/.minecraft/saves");
         let new = dir.join("PrismLauncher/instances/B/minecraft/saves");
-        for d in [&official, &old, &new] {
+        let modrinth = dir.join("ModrinthApp/profiles/C/saves");
+        for d in [&official, &old, &new, &modrinth] {
             std::fs::create_dir_all(d).unwrap();
         }
         let found = save_dirs(&|k| (k == "APPDATA").then(|| dir.clone()));
-        assert_eq!(found, [official, old, new]);
+        assert_eq!(found, [official, old, new, modrinth]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

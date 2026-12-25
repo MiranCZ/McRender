@@ -247,7 +247,7 @@ mod tests {
     fn provenance_survives_a_json_round_trip() {
         let p = Provenance {
             tool: "mcrender 0.1.0".into(),
-            mc_version: "26.2".into(),
+            mc_version: mcassets::DEFAULT_VERSION.into(),
             resolution: [1920, 1080],
             samples: 256,
             camera: Bookmark { pos: [1.0, 2.0, 3.0], yaw_deg: 45.0, pitch_deg: -12.0 },

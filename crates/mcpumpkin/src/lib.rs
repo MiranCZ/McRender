@@ -44,7 +44,7 @@ use std::{
 };
 
 /// The Pumpkin revision this was written against, for provenance.
-pub const PUMPKIN_REV: &str = "386020ef";
+pub const PUMPKIN_REV: &str = "07c5eb10";
 
 pub struct World {
     gen: Box<WorldGenerator>,
@@ -174,7 +174,9 @@ impl World {
                     caches.push(cache);
                 }
             }
-            caches.par_iter_mut().for_each(|c| c.advance(StagedChunkEnum::Features, &self.gen, &portal, &lighting));
+            caches.par_iter_mut().for_each(|c| {
+                assert!(c.advance(StagedChunkEnum::Features, &self.gen, &portal, &lighting));
+            });
             featured += caches.len();
             for cache in caches {
                 let (x0, z0) = (cache.x, cache.z);
@@ -440,6 +442,7 @@ const LEAVES: &[&str] = &[
 /// precede the substrings that would also catch them.
 const SURFACES: &[(&str, &str, bool)] = &[
     ("pale_garden", "pale_oak_leaves", true),
+    ("dappled_forest", "orange_poplar_leaves", true),
     ("dark_forest", "dark_oak_leaves", true),
     ("birch_forest", "birch_leaves", true),
     ("cherry_grove", "cherry_leaves", true),
@@ -488,6 +491,7 @@ mod tests {
     #[test]
     fn specific_biomes_win_over_the_substrings_that_contain_them() {
         assert_eq!(surface_for("dark_forest"), ("dark_oak_leaves", true));
+        assert_eq!(surface_for("dappled_forest"), ("orange_poplar_leaves", true));
         assert_eq!(surface_for("birch_forest"), ("birch_leaves", true));
         assert_eq!(surface_for("old_growth_spruce_taiga"), ("spruce_leaves", true));
         assert_eq!(surface_for("minecraft:desert"), ("sand", false));

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Regenerate docs/FORMAT-26.2.md's measurements from the real jars.
+"""Take docs/FORMAT-26.2.md's measurements from the real jars.
 
 Nothing here is guesswork about the format: it reads the server jar
 `mcrender pregen` downloaded and your own client jar, and reports what is actually in them. Run after a Minecraft version
 bump to see what moved.
 
-    scripts/recon.py worlds/alpha ~/.minecraft/versions/26.2/26.2.jar
+    scripts/recon.py worlds/alpha ~/.minecraft/versions/26.4.1/26.4.1.jar
 """
 import collections
 import io
@@ -119,7 +119,7 @@ def report_server(path):
 
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "worlds/alpha"
-    default = os.path.expanduser("~/.minecraft/versions/26.2/26.2.jar")
+    default = os.path.expanduser("~/.minecraft/versions/26.4.1/26.4.1.jar")
     client = sys.argv[2] if len(sys.argv) > 2 else default
     try:
         report_client(client)

@@ -9,18 +9,18 @@ shadows, bounced light, real reflections and fog that the sun shines through.
 It can make up a world of its own or open one of your saves, and it works both as
 a live viewer with a slider for everything and from the command line.
 
-![A forest of dark oaks and giant mushrooms below a snowy peak, with a hazy lake behind](docs/images/forest-lake.jpg)
-*`scenic --seed 12345`*
+![Red, orange and yellow poplars on a misty lake shore, with green hills and snowy peaks behind](docs/images/autumn.jpg)
+*`scenic --seed 3 --center -1888,2080`*
 
-![Orange badlands with rock spires along a river, and pale islands in the distance](docs/images/badlands.jpg)
+![Banded rock spires above a blue river in orange badlands, against a low sun](docs/images/badlands.jpg)
 *`scenic --seed 8675309`*
 
 ## Quick start
 
 You need:
 
-- Minecraft: Java Edition, with version **26.2** installed. In the launcher, make
-  an installation for 26.2 and start it once.
+- Minecraft: Java Edition, with version **26.4.1** installed. In the launcher, make
+  an installation for 26.4.1 and start it once.
 - Rust 1.97 or newer, a discrete GPU and about 2 GB of disk for the build.
 
 From a clone of this repository:
@@ -34,8 +34,8 @@ This invents a random world, looks for a good view in it and writes
 image takes about 20 seconds on an RTX 4060.
 
 The textures and block models are read from your own copy of the game, and never
-downloaded. The official launcher and Prism are found by themselves; for any other,
-add `--client-jar path/to/26.2.jar` the first time.
+downloaded. The official launcher, Prism and the Modrinth app are found by
+themselves; for any other, add `--client-jar path/to/26.4.1.jar` the first time.
 
 ```
 cargo run --release -p mcrender -- scenic --seed 12345 --preset golden-hour
@@ -81,8 +81,8 @@ The image keeps improving for as long as you hold still.
 - Developed and tested on Linux with an NVIDIA GPU. Windows should work
   too, and CI runs the tests there, but it has had far less use. macOS and AMD may
   work; nobody has checked.
-- Built for Minecraft 26.2. Blocks it does not know are left out, and it tells
-  you which.
+- Built for Minecraft 26.4.1. Worlds from 26.2 open too. Blocks it does not know
+  are left out, and it tells you which.
 - Landscapes only: no mobs, players or items. Blocks the game draws in code, such
   as chests and banners, appear as simple stand-ins.
 - It is an exterior renderer. Caves work, but a camera inside solid rock does not.

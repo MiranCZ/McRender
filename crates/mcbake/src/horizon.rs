@@ -552,20 +552,27 @@ pub fn column_color(assets: &Assets, mat: usize, biome: u16) -> [f32; 3] {
 
 /// A ring covers up to two orders of magnitude more chunks than the voxel
 /// window, so re-surveying it on every run would dominate startup. The key
-/// covers the geometry and the region files' identity, so an edited world
-/// re-bakes and a moved camera does not.
+/// covers the geometry, the region files' identity and the version whose
+/// textures coloured it, so an edited world re-bakes and a moved camera does not.
 ///
 /// Fails rather than degrades when the save has no regions to identify. A key
 /// over the geometry alone would be the same number for every world at that
 /// geometry, so two saves would share one cache file and an edited world would
 /// never invalidate -- both silent, and both worse than not caching.
-pub fn cache_key(save: &Path, min: [i32; 2], dims: u32, cell: u32) -> Result<u64> {
+pub fn cache_key(
+    save: &Path,
+    mc_version: &str,
+    min: [i32; 2],
+    dims: u32,
+    cell: u32,
+) -> Result<u64> {
     let root = save_root(save);
     let identity = region_identity(&root)
         .with_context(|| format!("no overworld region dir under {}", root.display()))?;
 
     let mut h = Fnv::new();
     h.eat(save.to_string_lossy().as_bytes());
+    h.eat(mc_version.as_bytes());
     h.eat(&min[0].to_le_bytes());
     h.eat(&min[1].to_le_bytes());
     h.eat(&dims.to_le_bytes());

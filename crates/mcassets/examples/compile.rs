@@ -1,7 +1,7 @@
 //! Compile the asset tables and report what came out, so the numbers can be
 //! checked against the jar rather than assumed.
 //!
-//!     cargo run --release -p mcassets --example compile -- [--client-jar 26.2.jar]
+//!     cargo run --release -p mcassets --example compile -- [--client-jar 26.4.1.jar]
 
 use anyhow::Result;
 use mcassets::{material, Assets};

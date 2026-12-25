@@ -138,7 +138,7 @@ fn prepare_horizon(
     // A key that could not see the region files is not a key: it would be the
     // same number for every world at this geometry. Bake uncached rather than
     // risk serving another save's ring.
-    let file = match horizon::cache_key(path, center, horizon_extent, horizon_cell) {
+    let file = match horizon::cache_key(path, &assets.version, center, horizon_extent, horizon_cell) {
         Ok(key) => Some(cache.join("horizon").join(format!("{key:016x}.bin"))),
         Err(e) => {
             eprintln!("horizon: not caching ({e:#})");

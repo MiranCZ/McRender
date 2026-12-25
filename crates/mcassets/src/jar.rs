@@ -19,9 +19,8 @@ const STAMP: &str = ".extracted";
 pub const JAR_ENV: &str = "MCRENDER_CLIENT_JAR";
 
 /// Where launchers keep the client jar for `version`, on any platform.
-fn candidates(version: &str) -> Vec<PathBuf> {
-    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let (mut official, mut prism) = (Vec::new(), Vec::new());
+fn candidates(version: &str, var: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let (mut official, mut prism, mut modrinth) = (Vec::new(), Vec::new(), Vec::new());
     if let Some(home) = var("HOME") {
         official.extend([
             home.join(".minecraft"),
@@ -34,16 +33,37 @@ fn candidates(version: &str) -> Vec<PathBuf> {
             home.join(".local/share/multimc"),
             home.join("Library/Application Support/PrismLauncher"),
         ]);
+        modrinth.extend([
+            home.join(".local/share/ModrinthApp"),
+            home.join(".var/app/com.modrinth.ModrinthApp/data/ModrinthApp"),
+            home.join("Library/Application Support/ModrinthApp"),
+        ]);
     }
     if let Some(data) = var("APPDATA") {
         official.push(data.join(".minecraft"));
         prism.push(data.join("PrismLauncher"));
+        modrinth.push(data.join("ModrinthApp"));
     }
     let official = official.into_iter().map(|d| d.join(format!("versions/{version}/{version}.jar")));
     let prism = prism.into_iter().map(|d| {
         d.join(format!("libraries/com/mojang/minecraft/{version}/minecraft-{version}-client.jar"))
     });
-    official.chain(prism).collect()
+    let modrinth = modrinth.into_iter().flat_map(|d| modrinth_jars(&d, version));
+    official.chain(prism).chain(modrinth).collect()
+}
+
+/// The Modrinth app keeps one jar per game version and mod loader, as in
+/// `26.4.1/26.4.1.jar` and `26.4.1-0.20.1/26.4.1-0.20.1.jar`. Both are the
+/// unmodified client; the loader's own files are elsewhere.
+fn modrinth_jars(app: &Path, version: &str) -> Vec<PathBuf> {
+    let mut names: Vec<String> = fs::read_dir(app.join("meta/versions"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.strip_prefix(version).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')))
+        .collect();
+    names.sort();
+    names.iter().map(|n| app.join("meta/versions").join(n).join(format!("{n}.jar"))).collect()
 }
 
 #[derive(Deserialize)]
@@ -80,7 +100,8 @@ fn find(version: &str, named: Option<&Path>) -> Result<PathBuf> {
         check(&jar, version)?;
         return Ok(jar);
     }
-    if let Some(jar) = candidates(version).into_iter().find(|p| check(p, version).is_ok()) {
+    let var = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    if let Some(jar) = candidates(version, &var).into_iter().find(|p| check(p, version).is_ok()) {
         return Ok(jar);
     }
     bail!(
@@ -214,6 +235,25 @@ mod tests {
         for p in [good, old, server, junk] {
             let _ = fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn the_modrinth_app_is_searched_with_and_without_a_mod_loader() {
+        let dir = std::env::temp_dir().join(format!("mcassets-modrinth-{}", std::process::id()));
+        let versions = dir.join("ModrinthApp/meta/versions");
+        for n in ["26.4", "26.4.1-0.20.1", "26.4.1", "26.4.10", "1.21"] {
+            fs::create_dir_all(versions.join(n)).unwrap();
+        }
+        let found = candidates("26.4.1", &|k| (k == "APPDATA").then(|| dir.clone()));
+        let ours: Vec<_> = found.iter().filter(|p| p.starts_with(&versions)).collect();
+        assert_eq!(
+            ours,
+            [
+                &versions.join("26.4.1/26.4.1.jar"),
+                &versions.join("26.4.1-0.20.1/26.4.1-0.20.1.jar"),
+            ]
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

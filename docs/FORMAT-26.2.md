@@ -7,6 +7,20 @@ taken from documentation. Regenerate any of this with `scripts/recon.py`.
 The asset compiler and the region reader are written against these numbers rather
 than against the community wiki, which is wrong about parts of the chunk format.
 
+## What moved by 26.4.1
+
+The numbers below are 26.2's. Comparing its client jar with 26.4.1's (DataVersion
+5141):
+
+- 115 blockstates are new, none is gone, and none of the old ones changed. A 26.2
+  world therefore reads against 26.4.1's tables as it is.
+- A blockstate variant may carry `z` beside `x` and `y`, applied last. Only
+  `icicle` uses it, always at 180.
+- Model elements may carry `shade_direction_override`, which only steers the game's
+  own flat shading and is ignored here.
+- Biomes gained `dappled_forest` and `ice_caves`; the colour fields are where they
+  were. Mob spawns moved under `attributes`.
+
 ## Jar layout
 
 `server.jar` is a **bundler**, not the server. The real jar is nested at

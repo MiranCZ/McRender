@@ -30,7 +30,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const DEFAULT_VERSION: &str = "26.2";
+pub const DEFAULT_VERSION: &str = "26.4.1";
 
 /// Air is material 0, so `id != 0` still means "something is there".
 pub const AIR: u16 = 0;
