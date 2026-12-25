@@ -848,7 +848,13 @@ fn distant_plants_are_as_dark_as_near_ones() {
     let biome = a.biomes.id("minecraft:plains").expect("plains");
     let t = a.biomes.tint(biome);
     let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    for (block, tint) in [("minecraft:grass_block", t.grass), ("minecraft:oak_leaves", t.foliage)] {
+    let hex = |c: u32| [16, 8, 0].map(|s| (c >> s & 0xff) as f32 / 255.0);
+    for (block, tint) in [
+        ("minecraft:grass_block", t.grass),
+        ("minecraft:oak_leaves", t.foliage),
+        ("minecraft:spruce_leaves", hex(0x619961)),
+        ("minecraft:birch_leaves", hex(0x80a755)),
+    ] {
         let mat = a.material_for(block, &props(&[])) as usize;
         let far = mcbake::horizon::column_color(&a, mat, biome);
         for k in 0..3 {

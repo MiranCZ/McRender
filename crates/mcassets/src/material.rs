@@ -107,6 +107,12 @@ impl MaterialRecord {
             && (self.flags & FLAG_WATER) == 0
     }
 
+    /// The constant tint in linear light, white for a material without one. The
+    /// packed record keeps the sRGB bytes and the shader decodes them itself.
+    pub fn linear_const_tint(&self) -> [f32; 3] {
+        [16, 8, 0].map(|s| crate::srgb_to_linear((self.const_tint >> s) as u8))
+    }
+
     /// `elems_at` and `faces_at` are where those sections begin in the finished
     /// buffer, so the record carries absolute word offsets and the shader needs
     /// no lookup to follow them.

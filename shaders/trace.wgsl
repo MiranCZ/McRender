@@ -229,9 +229,12 @@ fn mat_face_base(id: u32) -> u32 {
     return mat_word(id, 4u);
 }
 
+/// Decoded here because it comes in a buffer. The biome colours it stands in for
+/// come through an sRGB texture, and the two have to mean the same thing.
 fn mat_const_tint(id: u32) -> vec3<f32> {
-    let c = mat_word(id, 2u);
-    return vec3<f32>(f32((c >> 16u) & 0xffu), f32((c >> 8u) & 0xffu), f32(c & 0xffu)) / 255.0;
+    let w = mat_word(id, 2u);
+    let c = vec3<f32>(f32((w >> 16u) & 0xffu), f32((w >> 8u) & 0xffu), f32(w & 0xffu)) / 255.0;
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 
 fn mat_pbr(id: u32) -> vec4<f32> {

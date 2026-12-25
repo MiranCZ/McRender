@@ -379,6 +379,23 @@ impl Assets {
             .collect()
     }
 
+    /// What multiplies a material's tinted faces under a biome, in linear light.
+    ///
+    /// The one way to get a tint outside the shader. They are written down in
+    /// sRGB, as every colour in the game's files is, and multiplying one in
+    /// without decoding it leaves whatever it was meant to darken far too pale.
+    pub fn tint(&self, m: &MaterialRecord, biome: u16) -> [f32; 3] {
+        let t = self.biomes.tint(biome);
+        let c = match m.tint_source {
+            material::TINT_GRASS => t.grass,
+            material::TINT_FOLIAGE => t.foliage,
+            material::TINT_DRY_FOLIAGE => t.dry_foliage,
+            material::TINT_WATER => t.water,
+            _ => return m.linear_const_tint(),
+        };
+        c.map(|v| srgb_to_linear((v * 255.0 + 0.5) as u8))
+    }
+
     /// RGB power of one emitting voxel: the sprite's mean colour, the constant
     /// tint if the material carries one, and the same emission x 3.0 the shader
     /// applies to a directly-seen hit -- so a glowstone face and the light it
@@ -391,16 +408,7 @@ impl Assets {
     pub fn emitter_power(&self, id: u16) -> [f32; 3] {
         let m = &self.materials[id as usize];
         let c = self.glow_hue(m, self.avg_color[id as usize]);
-        let t = if m.tint_source == material::TINT_CONST {
-            let k = m.const_tint;
-            [
-                ((k >> 16) & 0xff) as f32 / 255.0,
-                ((k >> 8) & 0xff) as f32 / 255.0,
-                (k & 0xff) as f32 / 255.0,
-            ]
-        } else {
-            [1.0; 3]
-        };
+        let t = m.linear_const_tint();
         let e = m.emission as f32 / 255.0 * 3.0;
         [c[0] * t[0] * e, c[1] * t[1] * e, c[2] * t[2] * e]
     }

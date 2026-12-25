@@ -8,7 +8,7 @@
 
 use crate::camera::Camera;
 use glam::Vec3;
-use mcassets::{material, Assets};
+use mcassets::Assets;
 use mcbake::MapData;
 
 /// How far above the clicked surface the camera lands. Roughly standing eye
@@ -151,30 +151,9 @@ fn shade(data: &MapData, assets: &Assets) -> egui::ColorImage {
             }
 
             let mat = data.top[i] as usize;
-            let mut c = Vec3::from_array(assets.avg_color[mat]);
-
-            // Same convention as the trace shader: the tint is a raw 0-1 colour
-            // multiplied onto linear albedo. Only the up face matters here.
-            let m = &assets.materials[mat];
-            if assets.geom.face(m.geom.face_base, 1).is_some_and(|f| f.tinted) {
-                let t = assets.biomes.tint(biome_at(data, x as u32, z as u32));
-                let tint = match m.tint_source {
-                    material::TINT_GRASS => t.grass,
-                    material::TINT_FOLIAGE => t.foliage,
-                    material::TINT_DRY_FOLIAGE => t.dry_foliage,
-                    material::TINT_WATER => t.water,
-                    material::TINT_CONST => {
-                        let c = m.const_tint;
-                        [
-                            ((c >> 16) & 0xff) as f32 / 255.0,
-                            ((c >> 8) & 0xff) as f32 / 255.0,
-                            (c & 0xff) as f32 / 255.0,
-                        ]
-                    }
-                    _ => [1.0, 1.0, 1.0],
-                };
-                c *= Vec3::from_array(tint);
-            }
+            // The colour the terrain has from afar, which is what a map shows.
+            let biome = biome_at(data, x as u32, z as u32);
+            let mut c = Vec3::from_array(mcbake::horizon::column_color(assets, mat, biome));
 
             let (xi, zi) = (x as i64, z as i64);
             let dx = hget(xi + 1, zi) - hget(xi - 1, zi);
