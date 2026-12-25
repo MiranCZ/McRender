@@ -53,6 +53,20 @@ pub fn unpack(data: &[i64], bits: u32, count: usize) -> Vec<u16> {
     out
 }
 
+/// The inverse of [`unpack`]. Values must fit in `bits`, which must not be 0.
+pub fn pack(values: &[u16], bits: u32) -> Vec<i64> {
+    let per_long = (64 / bits) as usize;
+    values
+        .chunks(per_long)
+        .map(|c| {
+            c.iter().enumerate().fold(0u64, |w, (i, &v)| {
+                debug_assert!((v as u64) < 1 << bits);
+                w | (v as u64) << (i as u32 * bits)
+            }) as i64
+        })
+        .collect()
+}
+
 /// Longs a well-formed container should contain, for validation.
 pub fn expected_longs(bits: u32, count: usize) -> usize {
     if bits == 0 {
@@ -132,6 +146,16 @@ mod tests {
     fn truncated_data_does_not_panic() {
         let out = unpack(&[0i64], 4, 4096);
         assert_eq!(out.len(), 4096);
+    }
+
+    #[test]
+    fn packing_is_undone_by_unpacking() {
+        for bits in [1, 4, 5, 9, 12] {
+            let values: Vec<u16> = (0..300u32).map(|i| (i * 37 % (1 << bits)) as u16).collect();
+            let packed = pack(&values, bits);
+            assert_eq!(packed.len(), expected_longs(bits, values.len()));
+            assert_eq!(unpack(&packed, bits, values.len()), values, "{bits} bits");
+        }
     }
 
     #[test]

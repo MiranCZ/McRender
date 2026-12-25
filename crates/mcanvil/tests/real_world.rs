@@ -1,4 +1,5 @@
-//! Ground-truth tests against a locally generated 26.2 world.
+//! Ground-truth tests against locally generated worlds, `worlds/alpha` from 26.2
+//! and, for what 26.4.1 changed, any that `mcrender pregen` made since.
 //!
 //! These lock in what `examples/dump_chunk` measured on real data, so a future
 //! Minecraft version that changes the format fails here loudly rather than
@@ -40,6 +41,51 @@ fn any_region() -> Option<(PathBuf, Region)> {
         .or_else(|| files.first().cloned())?;
     let region = Region::open(&path).ok()?;
     Some((path, region))
+}
+
+/// The spawn region of one world per version a real server wrote.
+fn regions_by_version() -> Vec<(i32, Region)> {
+    let mut found = std::collections::BTreeMap::new();
+    for dir in std::fs::read_dir("../../worlds").into_iter().flatten().flatten() {
+        // Only what the server wrote is ground truth; `--pumpkin` is our own.
+        let root = dir.path().join("world");
+        if !dir.path().join("server.jar").is_file() {
+            continue;
+        }
+        let Some(version) = mcanvil::level::read_level(&root).ok().and_then(|l| l.data_version)
+        else {
+            continue;
+        };
+        let Some(regions) = region_dir(&root, Dimension::Overworld) else { continue };
+        if let Ok(region) = Region::open(&regions.join("r.0.0.mca")) {
+            found.entry(version).or_insert(region);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// What 26.4.1 changed without changing a single key's name, so that nothing but
+/// a count can notice: `biomes` went from one entry per cell to one per block.
+#[test]
+fn every_versions_biomes_and_states_have_the_length_they_are_read_at() {
+    for (version, region) in regions_by_version() {
+        let (chunks, skipped) = region.chunks().expect("read region");
+        assert!(!chunks.is_empty(), "{version}: no chunk parsed; {:?}", skipped.first());
+        let mut mixed = 0;
+        for section in chunks.iter().flat_map(|c| &c.sections) {
+            if let Some(b) = section.block_states.as_ref().filter(|b| b.data.is_some()) {
+                let want = bits::expected_longs(bits::block_bits(b.palette.len()), 4096);
+                assert_eq!(b.data.as_ref().unwrap().len(), want, "{version}: block states");
+            }
+            if let Some(b) = section.biomes.as_ref().filter(|b| b.data.is_some()) {
+                let want = bits::expected_longs(bits::biome_bits(b.palette.len()), b.side().pow(3));
+                assert_eq!(b.data.as_ref().unwrap().len(), want, "{version}: biomes");
+                mixed += 1;
+            }
+        }
+        assert!(mixed > 0, "{version}: no section with two biomes in a whole region");
+        eprintln!("DataVersion {version}: {} chunks, {mixed} mixed biome sections", chunks.len());
+    }
 }
 
 /// Every region in the save, for tests that need to reason about the edge.

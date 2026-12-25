@@ -28,7 +28,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
 };
 
@@ -162,6 +162,10 @@ pub struct BakeStats {
     pub chunks_used: usize,
     pub chunks_partial: usize,
     pub chunks_failed: usize,
+    /// Why the first of `chunks_failed` could not be read. They nearly always
+    /// share one reason, and it is the whole diagnosis: a format this does not
+    /// know looks exactly like an empty world without it.
+    pub failure: Option<String>,
     pub voxels: usize,
     pub non_air: usize,
     /// Content hash of the region files this window read. See [`hash_regions`].
@@ -214,7 +218,7 @@ fn hash_regions(files: &[(i32, i32, std::path::PathBuf)], opts: &BakeOptions<'_>
     fnv1a(&combined)
 }
 
-/// Biome name at a 4x4x4 cell of `chunk`, given the surface height of that cell.
+/// Biome name in the middle of a 4x4x4 cell of `chunk`, given the surface height of that cell.
 ///
 /// `cell_x`/`cell_z` are 0..3 within the chunk. A column with no solid block at
 /// all falls back to the first section that carries biome data, which is what
@@ -233,14 +237,7 @@ pub(crate) fn chunk_biome(
         .find(|s| s.y as i32 == sec_y && s.biomes.is_some())
         .or_else(|| chunk.sections.iter().find(|s| s.biomes.is_some()))?;
     let b = section.biomes.as_ref()?;
-    if b.palette.len() == 1 {
-        return b.palette.first().cloned();
-    }
-    // 4x4x4 cells in YZX order, four per axis.
-    let y4 = (y.rem_euclid(16) / 4) as usize;
-    let i = (y4 * 4 + cell_z) * 4 + cell_x;
-    let idx = *b.indices().get(i)?;
-    b.palette.get(idx as usize).cloned()
+    b.at(cell_x * 4 + 2, y.rem_euclid(16) as usize, cell_z * 4 + 2).map(str::to_string)
 }
 
 /// How far along a bake is.
@@ -378,6 +375,7 @@ pub fn bake_window_with(
     let used = AtomicUsize::new(0);
     let partial = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
+    let failure = OnceLock::new();
 
     // Only regions overlapping the window are worth opening.
     let wanted: Vec<_> = region_files(&dir)?
@@ -414,10 +412,14 @@ pub fn bake_window_with(
                 chunks: used.load(Ordering::Relaxed),
             });
         };
-        let Ok(region) = Region::open(path) else {
-            failed.fetch_add(1, Ordering::Relaxed);
-            report();
-            return;
+        let region = match Region::open(path) {
+            Ok(r) => r,
+            Err(e) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                let _ = failure.set(format!("{e:#}"));
+                report();
+                return;
+            }
         };
         let Ok(present) = region.present() else {
             report();
@@ -432,8 +434,9 @@ pub fn bake_window_with(
                     return;
                 }
                 Err(Skipped::Absent) => return,
-                Err(Skipped::Failed(_)) => {
+                Err(Skipped::Failed(e)) => {
                     failed.fetch_add(1, Ordering::Relaxed);
+                    let _ = failure.set(format!("{e:#}"));
                     return;
                 }
             };
@@ -580,6 +583,7 @@ pub fn bake_window_with(
         chunks_used: used.load(Ordering::Relaxed),
         chunks_partial: partial.load(Ordering::Relaxed),
         chunks_failed: failed.load(Ordering::Relaxed),
+        failure: failure.into_inner(),
         voxels: total,
         non_air,
         region_hash,

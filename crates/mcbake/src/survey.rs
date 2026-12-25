@@ -16,12 +16,15 @@ use anyhow::{Context, Result};
 use mcanvil::{
     chunk::ChunkSurface,
     paths::{region_dir, region_files, save_root, Dimension},
-    region::Region,
+    region::{Region, Skipped},
 };
 use rayon::prelude::*;
 use std::{
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
 };
 
 /// Stops at the surface of a fluid.
@@ -138,6 +141,7 @@ pub fn survey(save: &Path, opts: &BakeOptions<'_>) -> Result<SurveyMap> {
     anyhow::ensure!(!files.is_empty(), "{} has no region files", dir.display());
 
     let done = AtomicUsize::new(0);
+    let failure = OnceLock::new();
     let total = files.len();
     opts.at(Phase::Regions { done: 0, total, chunks: 0 });
 
@@ -156,8 +160,12 @@ pub fn survey(save: &Path, opts: &BakeOptions<'_>) -> Result<SurveyMap> {
                     for (cx, cz) in present {
                         // One bad chunk never kills a survey, the same rule the
                         // bake follows.
-                        if let Ok(c) = region.read_surface(cx, cz) {
-                            out.extend(stat(&c));
+                        match region.read_surface(cx, cz) {
+                            Ok(c) => out.extend(stat(&c)),
+                            Err(Skipped::Failed(e)) => {
+                                let _ = failure.set(format!("{e:#}"));
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -171,7 +179,12 @@ pub fn survey(save: &Path, opts: &BakeOptions<'_>) -> Result<SurveyMap> {
     anyhow::ensure!(!opts.cancelled(), "survey cancelled");
 
     let stats: Vec<ChunkStat> = per_region.into_iter().flatten().collect();
-    anyhow::ensure!(!stats.is_empty(), "{} has no fully generated chunks", dir.display());
+    if stats.is_empty() {
+        match failure.into_inner() {
+            Some(why) => anyhow::bail!("could not read any chunk in {}: {why}", dir.display()),
+            None => anyhow::bail!("{} has no fully generated chunks", dir.display()),
+        }
+    }
 
     let (mut x0, mut z0, mut x1, mut z1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
     for s in &stats {

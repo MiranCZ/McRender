@@ -63,7 +63,15 @@ pub(crate) fn prepare_with(
     let (grid, stats) =
         mcbake::bake_window_with(std::path::Path::new(save), center, extent, y, assets, &opts)?;
     let bake = t.elapsed().as_secs_f32();
-    anyhow::ensure!(stats.chunks_used > 0, "no chunks in the requested window");
+    if stats.chunks_used == 0 {
+        match &stats.failure {
+            Some(why) => anyhow::bail!(
+                "none of the {} chunks in the requested window could be read: {why}",
+                stats.chunks_failed
+            ),
+            None => anyhow::bail!("no chunks in the requested window"),
+        }
+    }
 
     let camera = mcbake::suggest_camera(&grid);
     let dense = grid.bytes();

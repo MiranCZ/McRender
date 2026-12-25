@@ -98,6 +98,9 @@ fn bake_report(stats: &mcbake::BakeStats) -> Vec<String> {
             stats.chunks_used, stats.chunks_partial, stats.chunks_failed
         ));
     }
+    if let Some(why) = &stats.failure {
+        out.push(format!("could not read a chunk: {why}"));
+    }
     if stats.unknown_voxels > 0 {
         out.push(format!(
             "{} blocks baked as air — this asset table does not have them:",

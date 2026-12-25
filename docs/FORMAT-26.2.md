@@ -21,6 +21,19 @@ The numbers below are 26.2's. Comparing its client jar with 26.4.1's (DataVersio
 - Biomes gained `dappled_forest` and `ice_caves`; the colour fields are where they
   were. Mob spawns moved under `attributes`.
 
+Chunks changed more, all of it measured on a world the 26.4.1 server made. The
+reader takes either form, since an updated world holds both:
+
+- `Status` is now `status`. Everything else at the top level kept its name.
+- A block palette entry used to be `{Name, Properties?}`. Now it is a plain string
+  when no state in the palette has properties, and otherwise `{id, properties}`, with
+  the ones that have none boxed as `{"": name}`, because an NBT list holds one type.
+- **`biomes` holds one entry per block, 4096 to a section, under the same key** that
+  held 64, one per 4x4x4 cell. Only the length of `data` tells them apart. Unpacked
+  at the old size every index is still valid, so nothing fails: 12% of the cells just
+  come out as some other biome. The 64 are now `noise_biomes`, in unfinished chunks only.
+- `level.dat` is as it was, plus `version_history`.
+
 ## Jar layout
 
 `server.jar` is a **bundler**, not the server. The real jar is nested at
