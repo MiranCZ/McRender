@@ -1,8 +1,13 @@
 # Using McRender
 
-Every command runs from the repository root, because shaders, looks and the
-asset cache are found relative to it. (Starting the built program itself, by
-double-clicking it for example, finds the repository it was built in.) A software GPU is refused, because
+The commands here are meant for the repository root, but the built program
+(`target/release/mcrender`) carries its shaders, looks and cameras inside it and
+runs from any folder. It keeps `worlds/`, `renders/` and the unpacked game files
+in `assets/generated/` in the folder it is started from, so give a copy of it a
+folder of its own. Files on disk win over the built-in ones: `shaders/`,
+`assets/looks/` and `assets/cams/` are used whenever they are there.
+
+A software GPU is refused, because
 `llvmpipe` reports a 128 MiB storage-buffer cap that would silently constrain
 the voxel volume; `MCRENDER_ALLOW_SOFTWARE=1` overrides that if you really want
 it. How the renderer works, and what it costs, is in
@@ -155,7 +160,8 @@ Right-drag to look, `WASD` to move, space/ctrl for up/down, shift to boost, `M`
 for the map, `L` for the launcher, `F12` for render mode, escape to close
 whatever is on top — inside a render it leaves the render, with the launcher up
 it closes the launcher, and only with nothing over the image does it quit. Edit
-any file in `shaders/` and the image updates on save; a syntax error prints a
+any file in `shaders/` (or the folder given with `--shaders`) and the image
+updates on save; a syntax error prints a
 diagnostic into the panel and keeps the last working pipeline rather than taking
 the window down.
 

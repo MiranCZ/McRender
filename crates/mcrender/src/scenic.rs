@@ -47,7 +47,7 @@ pub struct Args {
     pub sun: Option<(f32, f32)>,
     pub candidates: usize,
     pub finalists: usize,
-    pub shaders: String,
+    pub shaders: Option<String>,
     pub out: PathBuf,
     pub thumbs: Option<PathBuf>,
     pub mc_version: String,
@@ -154,7 +154,7 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     let tw = 320u32;
     let th = ((tw as f32 / aspect).round() as u32).max(1);
     let gpu = pollster::block_on(Gpu::headless())?;
-    let mut renderer = Renderer::new(&gpu, &args.shaders, tw, th, &vol, assets, &horizon)?;
+    let mut renderer = Renderer::new(&gpu, args.shaders.as_deref(), tw, th, &vol, assets, &horizon)?;
 
     // Sun relative to each view, chosen up front so the thumbnail is lit the
     // way the final image will be.

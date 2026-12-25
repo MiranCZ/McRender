@@ -1,5 +1,6 @@
 mod app;
 mod bloom;
+mod builtin;
 mod capture;
 mod camera;
 mod convergence;
@@ -80,9 +81,10 @@ enum Cmd {
     View {
         /// Save folder, or a directory `pregen` made (contains `world/`).
         save: String,
-        /// Directory of .wgsl sources, watched for hot reload.
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources, reloaded when you edit them. Defaults to
+        /// `shaders/` if there is one here, and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         /// Horizontal extent of the baked window, in blocks.
         #[arg(long, default_value_t = 512)]
         extent: u32,
@@ -115,8 +117,10 @@ enum Cmd {
         save: String,
         #[arg(long, default_value = "1920x1080")]
         res: String,
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources. Defaults to `shaders/` if there is one here,
+        /// and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         #[arg(long, default_value_t = 512)]
         extent: u32,
         /// Blocks across the coarse heightfield that continues the world past
@@ -155,8 +159,10 @@ enum Cmd {
         out: String,
         #[arg(long, default_value = "2048x2048")]
         res: String,
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources. Defaults to `shaders/` if there is one here,
+        /// and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         /// Only blocks whose name contains this, for looking at one family.
         #[arg(long)]
         filter: Option<String>,
@@ -180,8 +186,10 @@ enum Cmd {
         out: String,
         #[arg(long, default_value = "1920x1080")]
         res: String,
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources. Defaults to `shaders/` if there is one here,
+        /// and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         #[arg(long, default_value_t = 512)]
         extent: u32,
         /// Blocks across the coarse heightfield that continues the world past
@@ -241,8 +249,10 @@ enum Cmd {
         out: Option<String>,
         #[arg(long, default_value = "1920x1080")]
         res: String,
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources. Defaults to `shaders/` if there is one here,
+        /// and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         /// Window centre, `x,z`. Chosen from the terrain estimate when omitted.
         #[arg(long, allow_hyphen_values = true)]
         center: Option<String>,
@@ -327,8 +337,10 @@ enum Cmd {
     /// the blit survived three milestones for exactly that reason: every image
     /// anyone looked at outside the viewer was correct.
     Blitcheck {
-        #[arg(long, default_value = "shaders")]
-        shaders: String,
+        /// Folder of .wgsl sources. Defaults to `shaders/` if there is one here,
+        /// and to the built-in ones if not.
+        #[arg(long)]
+        shaders: Option<String>,
         #[command(flatten)]
         assets: AssetArgs,
     },
@@ -345,14 +357,14 @@ fn parent_dir(save: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-/// Resolve a `--preset`/`--cam` argument: a bare name looks in the standard
-/// directory, anything with a separator or extension is a path.
-fn resolve(dir: &str, name: &str) -> std::path::PathBuf {
+/// Resolve a `--preset`/`--cam` argument: a bare name is a saved or built-in one,
+/// anything with a separator or extension is a path.
+fn resolve(dir: &str, name: &str) -> Result<preset::Source> {
     let p = std::path::Path::new(name);
     if p.extension().is_some() || has_separator(name, cfg!(windows)) {
-        return p.to_path_buf();
+        return Ok(preset::Source::File(p.to_path_buf()));
     }
-    std::path::Path::new(dir).join(format!("{name}.json"))
+    preset::find(dir, name)
 }
 
 fn has_separator(name: &str, windows: bool) -> bool {
@@ -361,7 +373,7 @@ fn has_separator(name: &str, windows: bool) -> bool {
 
 /// The nearest directory above the program that has the shaders in it.
 ///
-/// Everything is found relative to the working directory, which is the
+/// Worlds and caches are found relative to the working directory, which is the
 /// repository when the launcher is started with `cargo run` and
 /// `target/release` when it is started by double-clicking it there.
 fn repository_of(exe: &std::path::Path) -> Option<&std::path::Path> {
@@ -434,8 +446,9 @@ fn sheet_grid(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
-        // Only here, where no argument can be relative to where we started.
-        if !std::path::Path::new("shaders").is_dir() {
+        // Only here, where no argument can be relative to where we started. A copy
+        // of the program outside any repository stays where it was started.
+        if !std::path::Path::new("shaders/trace.wgsl").is_file() {
             if let Some(root) = std::env::current_exe().ok().as_deref().and_then(repository_of) {
                 std::env::set_current_dir(root)?;
             }
@@ -444,7 +457,7 @@ fn main() -> Result<()> {
         // bare `view` compile the same tables into the same cache.
         return app::App::new(
             app::Boot {
-                shader_dir: "shaders".into(),
+                shader_dir: None,
                 asset_cache: "assets/generated".into(),
                 client_jar: None,
                 mc_version: mcassets::DEFAULT_VERSION.into(),
@@ -478,7 +491,7 @@ fn main() -> Result<()> {
             let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
             let (w, h) = (64u32, 64u32);
-            let mut r = renderer::Renderer::new(&gpu, &shaders, w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;
+            let mut r = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;
 
             let mut cam = camera::Camera::new(glam::Vec3::new(4.0, 5.0, -6.0));
             cam.yaw = 90f32.to_radians();
@@ -607,7 +620,7 @@ fn main() -> Result<()> {
                 None => None,
             };
             let preset = match &look_file {
-                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n))?,
+                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n)?)?,
                 None => Preset::default(),
             };
             let sun = sun.as_deref().map(|s| parse_pair::<f32>(s, ",", "--sun")).transpose()?;
@@ -672,7 +685,7 @@ fn main() -> Result<()> {
             let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
 
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
-            let mut renderer = renderer::Renderer::new(&gpu, &shaders, w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;
+            let mut renderer = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;
 
             // Down a narrow field of view from far enough back to be nearly
             // orthographic. Looking along the cube diagonal shows the top and two
@@ -745,11 +758,11 @@ fn main() -> Result<()> {
                 prepare(&save, [cx, cz], extent, (y0, y1), horizon_extent, horizon_cell, &cache, &assets)?;
 
             let preset = match &look_file {
-                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n))?,
+                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n)?)?,
                 None => Preset::default(),
             };
             let camera = match &cam {
-                Some(n) => preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n))?,
+                Some(n) => preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n)?)?,
                 // Above the highest voxel at the window's centre, looking level.
                 None => Bookmark { pos: prep.camera, ..Bookmark::default() },
             };
@@ -797,11 +810,11 @@ fn main() -> Result<()> {
             let (w, h) = parse_pair::<u32>(&res, "x", "--res")?;
 
             let look = match &look_file {
-                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n))?,
+                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n)?)?,
                 None => Preset::default(),
             };
             let bookmark = match &cam_file {
-                Some(n) => Some(preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n))?),
+                Some(n) => Some(preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n)?)?),
                 None => None,
             };
 
@@ -811,7 +824,7 @@ fn main() -> Result<()> {
                 prepare(&save, [cx, cz], extent, (y0, y1), horizon_extent, horizon_cell, &cache, &assets)?;
             let start = prep.camera;
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
-            let mut renderer = renderer::Renderer::new(&gpu, &shaders, w, h, &prep.vol, &assets, &prep.horizon)?;
+            let mut renderer = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &prep.vol, &assets, &prep.horizon)?;
 
             // A few angles: a ray that escapes to sky costs far less than one
             // grazing terrain, so a single view would not be representative. A
@@ -865,7 +878,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(y1 > y0, "--y range must be increasing");
 
             let mut p = match &look_file {
-                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n))?,
+                Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n)?)?,
                 None => Preset::default(),
             };
             // The command line overrides the preset, not the other way round: a
@@ -884,13 +897,13 @@ fn main() -> Result<()> {
             let prep =
                 prepare(&save, [cx, cz], extent, (y0, y1), horizon_extent, horizon_cell, &cache, &assets)?;
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
-            let mut renderer = renderer::Renderer::new(&gpu, &shaders, w, h, &prep.vol, &assets, &prep.horizon)?;
+            let mut renderer = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &prep.vol, &assets, &prep.horizon)?;
 
             let mut cam = camera::Camera::new(glam::Vec3::from_array(prep.camera));
             cam.yaw = yaw.to_radians();
             cam.pitch = pitch.to_radians();
             if let Some(n) = &cam_file {
-                preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n))?.apply(&mut cam);
+                preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n)?)?.apply(&mut cam);
             }
 
             let prov = Provenance {

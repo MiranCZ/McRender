@@ -28,7 +28,7 @@ use winit::{
 /// compile asset tables with nothing baked yet, and because all of it survives a
 /// world swap unchanged.
 pub struct Boot {
-    pub shader_dir: String,
+    pub shader_dir: Option<String>,
     pub asset_cache: PathBuf,
     /// Set when the user dropped their client jar on the window.
     pub client_jar: Option<PathBuf>,
@@ -119,8 +119,8 @@ struct Actions {
     save_cam: bool,
     export: bool,
     toggle_render: bool,
-    load_look: Option<PathBuf>,
-    load_cam: Option<PathBuf>,
+    load_look: Option<preset::Source>,
+    load_cam: Option<preset::Source>,
 }
 
 impl Actions {
@@ -235,8 +235,8 @@ struct State {
     cam_name: String,
     shot_name: String,
     /// Cached directory listings; a `read_dir` per frame would be silly.
-    looks: Vec<(String, PathBuf)>,
-    cams: Vec<(String, PathBuf)>,
+    looks: Vec<(String, preset::Source)>,
+    cams: Vec<(String, preset::Source)>,
     listed_at: Instant,
     /// What the last save, load or export came to, and whether it failed.
     notice: Result<String, String>,
@@ -385,7 +385,7 @@ impl State {
         let size = self.window.inner_size();
         let renderer = Renderer::new(
             &self.gpu,
-            &self.boot.shader_dir,
+            self.boot.shader_dir.as_deref(),
             size.width,
             size.height,
             &init.volume,
@@ -1052,8 +1052,8 @@ impl State {
         let mut save_cam = false;
         let mut export = false;
         let mut toggle_render = false;
-        let mut load_look: Option<PathBuf> = None;
-        let mut load_cam: Option<PathBuf> = None;
+        let mut load_look: Option<preset::Source> = None;
+        let mut load_cam: Option<preset::Source> = None;
         let in_render = scene.mode == Mode::Render;
 
         {
@@ -1308,9 +1308,9 @@ impl State {
                                 save_look = ui.button("save look").clicked();
                             });
                             ui.horizontal_wrapped(|ui| {
-                                for (name, path) in looks {
+                                for (name, source) in looks {
                                     if ui.small_button(name).clicked() {
-                                        load_look = Some(path.clone());
+                                        load_look = Some(source.clone());
                                     }
                                 }
                             });
@@ -1320,9 +1320,9 @@ impl State {
                                 save_cam = ui.button("save camera").clicked();
                             });
                             ui.horizontal_wrapped(|ui| {
-                                for (name, path) in cams {
+                                for (name, source) in cams {
                                     if ui.small_button(name).clicked() {
-                                        load_cam = Some(path.clone());
+                                        load_cam = Some(source.clone());
                                     }
                                 }
                             });
@@ -1515,17 +1515,17 @@ impl State {
                 self.refresh_lists();
             }
         }
-        if let Some(path) = acts.load_look {
-            notice = Some(say(preset::load_preset(&path).map(|p| {
+        if let Some(source) = acts.load_look {
+            notice = Some(say(preset::load_preset(&source).map(|p| {
                 self.preset = p;
-                format!("loaded {}", path.display())
+                format!("loaded {source}")
             })));
         }
-        if let Some(path) = acts.load_cam {
+        if let Some(source) = acts.load_cam {
             if let Some(scene) = self.scene.as_mut() {
-                notice = Some(say(preset::load_json::<Bookmark>(&path).map(|b| {
+                notice = Some(say(preset::load_json::<Bookmark>(&source).map(|b| {
                     b.apply(&mut scene.camera);
-                    format!("loaded {}", path.display())
+                    format!("loaded {source}")
                 })));
             }
         }

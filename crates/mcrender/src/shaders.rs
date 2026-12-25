@@ -1,3 +1,4 @@
+use crate::builtin;
 use anyhow::{Context, Result};
 use naga_oil::compose::{
     ComposableModuleDescriptor, Composer, NagaModuleDescriptor, ShaderLanguage,
@@ -10,21 +11,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Where the shaders are when no folder was named.
+const DIR: &str = "shaders";
+/// A folder without this one is somebody else's, whatever it is called.
+const MAIN: &str = "trace.wgsl";
+
 /// WGSL has no `#include` and naga will not link separate modules, so every
 /// multi-file shader goes through naga_oil's `#import` instead.
 pub struct ShaderSet {
-    dir: PathBuf,
-    _watcher: notify::RecommendedWatcher,
-    rx: Receiver<()>,
+    /// None when the shaders are the ones built into the program, which cannot
+    /// change while it runs.
+    live: Option<Live>,
     /// Debounce: editors write in bursts (truncate + write + rename).
     pending: Option<Instant>,
     /// Retained so a failed reload keeps rendering with the last good pipeline.
     pub last_error: Option<String>,
 }
 
-impl ShaderSet {
-    pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref().to_path_buf();
+/// A folder of shaders, watched for edits.
+struct Live {
+    dir: PathBuf,
+    _watcher: notify::RecommendedWatcher,
+    rx: Receiver<()>,
+}
+
+impl Live {
+    fn new(dir: PathBuf) -> Result<Self> {
         let (tx, rx) = channel();
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
@@ -44,19 +56,81 @@ impl ShaderSet {
             }
         })?;
         watcher.watch(&dir, RecursiveMode::Recursive)?;
+        Ok(Self { dir, _watcher: watcher, rx })
+    }
+}
 
-        Ok(Self {
-            dir,
-            _watcher: watcher,
-            rx,
-            pending: None,
-            last_error: None,
-        })
+/// The folder to read shaders from, or None for the built-in ones.
+///
+/// A folder that was asked for has to work: rendering with other shaders than the
+/// ones named would be a wrong image with nothing to show for it.
+fn folder(asked: Option<&str>, cwd: &Path) -> Result<Option<PathBuf>> {
+    let dir = cwd.join(asked.unwrap_or(DIR));
+    if dir.join(MAIN).is_file() {
+        return Ok(Some(dir));
+    }
+    anyhow::ensure!(asked.is_none(), "there is no {MAIN} in {}", dir.display());
+    Ok(None)
+}
+
+impl ShaderSet {
+    /// `dir` is the folder the user named, if any. Without one, `shaders/` in the
+    /// working directory is used when it is there and the built-in copy when not.
+    pub fn new(dir: Option<&str>) -> Result<Self> {
+        let live = folder(dir, Path::new(""))?.map(Live::new).transpose()?;
+        let set = Self { live, pending: None, last_error: None };
+        // Said out loud, because a `shaders/` left over from another version
+        // would otherwise be used without a word.
+        match &set.live {
+            Some(l) if set.is_built_in()? => eprintln!("shaders: {}", l.dir.display()),
+            Some(l) => eprintln!(
+                "shaders: {}, which differ from the ones this program was built with",
+                l.dir.display()
+            ),
+            None => eprintln!("shaders: built in"),
+        }
+        Ok(set)
+    }
+
+    /// Every shader's name and text, by name.
+    fn files(&self) -> Result<Vec<(String, Cow<'static, str>)>> {
+        let Some(live) = &self.live else {
+            return Ok(builtin::SHADERS.iter().map(|&(n, s)| (n.into(), s.into())).collect());
+        };
+        let mut files = Vec::new();
+        let dir = std::fs::read_dir(&live.dir)
+            .with_context(|| format!("reading {}", live.dir.display()))?;
+        for path in dir.filter_map(|e| e.ok().map(|e| e.path())) {
+            if path.extension().is_some_and(|e| e == "wgsl") {
+                let text = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                files.push((name, text.into()));
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// Whether the shaders in use are the ones the program carries. Other files
+    /// beside them are harmless.
+    fn is_built_in(&self) -> Result<bool> {
+        let files = self.files()?;
+        Ok(builtin::SHADERS.iter().all(|(n, s)| files.iter().any(|(m, t)| m == n && t == s)))
+    }
+
+    /// How a shader is named in a diagnostic.
+    fn label(&self, name: &str) -> String {
+        match &self.live {
+            Some(l) => l.dir.join(name).to_string_lossy().into_owned(),
+            None => format!("built-in {name}"),
+        }
     }
 
     /// True once the watcher has been quiet for a moment after a change.
     pub fn poll_dirty(&mut self) -> bool {
-        while self.rx.try_recv().is_ok() {
+        let Some(live) = &self.live else { return false };
+        while live.rx.try_recv().is_ok() {
             self.pending = Some(Instant::now());
         }
         match self.pending {
@@ -68,7 +142,7 @@ impl ShaderSet {
         }
     }
 
-    /// Compose every `.wgsl` in the directory, then build the entry module.
+    /// Compose every `.wgsl` there is, then build the entry module.
     ///
     /// Errors are returned as rendered diagnostics rather than panicking -- the
     /// caller keeps its previous pipeline and shows this in the UI. Losing the
@@ -91,19 +165,11 @@ impl ShaderSet {
         let mut composer = Composer::default()
             .with_capabilities(wgpu::naga::valid::Capabilities::IMMEDIATES);
 
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&self.dir)
-            .with_context(|| format!("reading {}", self.dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|e| e == "wgsl"))
-            .collect();
-        files.sort();
-
-        let entry_path = self.dir.join(entry);
+        let files = self.files()?;
 
         // Every non-entry file is registered as a composable module. naga_oil
         // resolves #import order internally, so registration order is free.
-        for path in files.iter().filter(|p| **p != entry_path) {
-            let src = std::fs::read_to_string(path)?;
+        for (name, src) in files.iter().filter(|(n, _)| n != entry) {
             // A file without a `#define_import_path` is a plain fragment, not an
             // importable module; skip rather than error so scratch files are fine.
             if !src.contains("#define_import_path") {
@@ -112,8 +178,8 @@ impl ShaderSet {
             // Bind the result first: `map_err(|e| ..&composer..)` would keep the
             // &mut borrow alive across a closure that also needs &composer.
             let added = composer.add_composable_module(ComposableModuleDescriptor {
-                source: &src,
-                file_path: &path.to_string_lossy(),
+                source: src,
+                file_path: &self.label(name),
                 language: ShaderLanguage::Wgsl,
                 ..Default::default()
             });
@@ -122,12 +188,14 @@ impl ShaderSet {
             }
         }
 
-        let src = std::fs::read_to_string(&entry_path)
-            .with_context(|| format!("reading entry {}", entry_path.display()))?;
+        let (_, src) = files
+            .iter()
+            .find(|(n, _)| n == entry)
+            .with_context(|| format!("{} is missing", self.label(entry)))?;
 
         let built = composer.make_naga_module(NagaModuleDescriptor {
-            source: &src,
-            file_path: &entry_path.to_string_lossy(),
+            source: src,
+            file_path: &self.label(entry),
             ..Default::default()
         });
         match built {
@@ -142,4 +210,60 @@ pub fn module_to_shader(device: &wgpu::Device, module: wgpu::naga::Module) -> wg
         label: Some("mcrender-composed"),
         source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shader the renderer builds a pipeline from.
+    const ENTRIES: [&str; 6] =
+        ["trace.wgsl", "clouds.wgsl", "bloom.wgsl", "post.wgsl", "blit.wgsl", "converge.wgsl"];
+
+    fn built_in() -> ShaderSet {
+        ShaderSet { live: None, pending: None, last_error: None }
+    }
+
+    /// Catches a new shader file that was never added to `builtin.rs`: it would
+    /// work in the repository and nowhere else.
+    #[test]
+    fn the_built_in_shaders_are_complete() {
+        for entry in ENTRIES {
+            built_in().compose(entry).unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert!(built_in().compose("nonsense.wgsl").unwrap_err().contains("missing"));
+    }
+
+    #[test]
+    fn a_folder_of_shaders_is_preferred_and_watched() {
+        let root = std::env::temp_dir().join(format!("mcrender-shaders-{}", std::process::id()));
+        let dir = root.join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A folder of that name with something else in it is not ours.
+        assert_eq!(folder(None, &root).unwrap(), None);
+        assert!(folder(Some(DIR), &root).is_err(), "a folder that was asked for must work");
+
+        for (name, text) in builtin::SHADERS {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        assert_eq!(folder(None, &root).unwrap(), Some(dir.clone()));
+
+        let mut set = built_in();
+        set.live = Some(Live::new(dir.clone()).unwrap());
+        assert!(set.is_built_in().unwrap());
+        assert!(!set.poll_dirty());
+
+        std::fs::write(dir.join("post.wgsl"), "not a shader").unwrap();
+        let start = Instant::now();
+        while !set.poll_dirty() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the edit was never noticed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!set.is_built_in().unwrap());
+        assert!(set.compose("post.wgsl").is_err(), "the edited file is the one compiled");
+
+        drop(set);
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

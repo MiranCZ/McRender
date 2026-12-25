@@ -9,10 +9,15 @@
 //! settings are lost is a screenshot that can never be re-rendered slightly
 //! differently, and that is the single most expensive thing to lose here.
 
+use crate::builtin;
 use crate::knobs::{Preset, Settings};
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 pub const LOOKS_DIR: &str = "assets/looks";
 pub const CAMS_DIR: &str = "assets/cams";
@@ -150,28 +155,74 @@ pub fn save_json<T: Serialize>(dir: &str, name: &str, value: &T) -> Result<PathB
     Ok(path)
 }
 
-pub fn load_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+/// Where a look or a camera is read from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source {
+    File(PathBuf),
+    BuiltIn(builtin::File),
 }
 
-/// Every `*.json` in `dir`, by stem, sorted. A missing directory is empty, not an
-/// error: the tool is usable before anything has been saved.
-pub fn list_json(dir: &str) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<_> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .filter_map(|p| {
-            let stem = p.file_stem()?.to_string_lossy().into_owned();
-            Some((stem, p))
-        })
+impl Source {
+    fn read(&self) -> Result<Cow<'static, str>> {
+        match self {
+            Self::File(path) => Ok(std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .into()),
+            Self::BuiltIn((_, text)) => Ok((*text).into()),
+        }
+    }
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "{}", path.display()),
+            Self::BuiltIn((name, _)) => write!(f, "built-in {name}"),
+        }
+    }
+}
+
+/// The looks or cameras that come with the program.
+fn built_in(dir: &str) -> &'static [builtin::File] {
+    match dir {
+        LOOKS_DIR => builtin::LOOKS,
+        CAMS_DIR => builtin::CAMS,
+        _ => &[],
+    }
+}
+
+/// Find the look or camera called `name`: a saved one before a built-in one, so
+/// that saving over a name changes what it means.
+pub fn find(dir: &str, name: &str) -> Result<Source> {
+    let all = list_json(dir);
+    if let Some((_, source)) = all.iter().find(|(n, _)| n == name) {
+        return Ok(source.clone());
+    }
+    let names: Vec<_> = all.iter().map(|(n, _)| n.as_str()).collect();
+    anyhow::bail!("there is no {name:?} in {dir}; there is {}", names.join(", "))
+}
+
+pub fn load_json<T: DeserializeOwned>(source: &Source) -> Result<T> {
+    serde_json::from_str(&source.read()?).with_context(|| format!("parsing {source}"))
+}
+
+/// Every `*.json` in `dir` and every built-in one it does not replace, by stem,
+/// sorted. A missing directory is empty, not an error: the tool is usable before
+/// anything has been saved.
+pub fn list_json(dir: &str) -> Vec<(String, Source)> {
+    let mut all: BTreeMap<String, Source> = built_in(dir)
+        .iter()
+        .map(|&file| (file.0.trim_end_matches(".json").to_string(), Source::BuiltIn(file)))
         .collect();
-    out.sort();
-    out
+    let saved = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok());
+    for path in saved.map(|e| e.path()) {
+        if path.extension().is_some_and(|e| e == "json") {
+            if let Some(stem) = path.file_stem() {
+                all.insert(stem.to_string_lossy().into_owned(), Source::File(path));
+            }
+        }
+    }
+    all.into_iter().collect()
 }
 
 /// Filesystem-safe name. Presets get typed into a text box, and a name with a
@@ -192,9 +243,8 @@ fn slug(name: &str) -> String {
 
 /// A preset file may carry a whole [`Preset`] or, from a hand-written file, just
 /// the trace-side [`Settings`].
-pub fn load_preset(path: &Path) -> Result<Preset> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
+pub fn load_preset(source: &Source) -> Result<Preset> {
+    let text = source.read()?;
     if let Ok(p) = serde_json::from_str::<Preset>(&text) {
         // A bare Settings object also parses as a Preset, because every field is
         // optional -- and would silently come back as all defaults. Only accept
@@ -203,8 +253,8 @@ pub fn load_preset(path: &Path) -> Result<Preset> {
             return Ok(p);
         }
     }
-    let settings: Settings = serde_json::from_str(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let settings: Settings =
+        serde_json::from_str(&text).with_context(|| format!("parsing {source}"))?;
     Ok(Preset { settings, ..Preset::default() })
 }
 
@@ -227,7 +277,7 @@ mod tests {
 
         let bare = dir.join("bare.json");
         std::fs::write(&bare, r#"{"turbidity":7.5,"fov_deg":35.0}"#).unwrap();
-        let p = load_preset(&bare).unwrap();
+        let p = load_preset(&Source::File(bare)).unwrap();
         assert_eq!(p.settings.turbidity, 7.5);
         assert_eq!(p.settings.fov_deg, 35.0);
 
@@ -236,11 +286,28 @@ mod tests {
         let full = dir.join("full.json");
         std::fs::write(&full, r#"{"settings":{"turbidity":7.5},"post":{"exposure_ev":-2.0}}"#)
             .unwrap();
-        let p = load_preset(&full).unwrap();
+        let p = load_preset(&Source::File(full)).unwrap();
         assert_eq!(p.settings.turbidity, 7.5);
         assert_eq!(p.post.exposure_ev, -2.0);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Tests run in the crate's own folder, where there is no `assets/`, so this
+    /// is what a copy of the program sees anywhere else.
+    #[test]
+    fn looks_and_cameras_come_with_the_program() {
+        assert!(!Path::new(LOOKS_DIR).exists());
+        for (name, _) in list_json(LOOKS_DIR) {
+            load_preset(&find(LOOKS_DIR, &name).unwrap()).unwrap();
+        }
+        for (name, _) in list_json(CAMS_DIR) {
+            load_json::<Bookmark>(&find(CAMS_DIR, &name).unwrap()).unwrap();
+        }
+        let golden = load_preset(&find(LOOKS_DIR, "golden-hour").unwrap()).unwrap();
+        assert_ne!(golden, Preset::default());
+        let err = find(LOOKS_DIR, "golden").unwrap_err().to_string();
+        assert!(err.contains("golden-hour"), "{err}");
     }
 
     #[test]

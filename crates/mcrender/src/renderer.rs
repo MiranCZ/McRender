@@ -213,7 +213,7 @@ impl Renderer {
     /// there very much is.
     pub fn new(
         gpu: &Gpu,
-        shader_dir: &str,
+        shader_dir: Option<&str>,
         width: u32,
         height: u32,
         vol: &BrickVolume,
@@ -233,7 +233,7 @@ impl Renderer {
 
     fn build(
         gpu: &Gpu,
-        shader_dir: &str,
+        shader_dir: Option<&str>,
         width: u32,
         height: u32,
         vol: &BrickVolume,
