@@ -57,7 +57,57 @@ fn emitter_words(vol: &BrickVolume, assets: &Assets) -> Vec<u32> {
         }
         w.push(reach);
     }
+    let cells = vol
+        .emitters
+        .iter()
+        .map(|&(pos, _)| [0, 1, 2].map(|k| (pos[k] - vol.min[k]) as u32 / LIGHT_CELL))
+        .collect::<Vec<_>>();
+    light_grid(&cells, vol.dims.map(|d| d.div_ceil(LIGHT_CELL)), &mut w);
     w
+}
+
+/// Blocks across one cell of the light grid.
+const LIGHT_CELL: u32 = 16;
+
+/// Append the light grid: which lights are close to each cell of the window.
+///
+/// Drawn from the whole list, a candidate light is nearly always one that cannot
+/// matter -- seventeen thousand in a cave window, a few dozen in the room. This
+/// gives the shader a short list to draw most of its candidates from.
+///
+/// A header of cell size and grid dimensions, then a start per cell and one past
+/// the end, then light indices. A cell lists every light in the 3x3x3 block of
+/// cells around it, so whether a light is on a point's list is a comparison of
+/// two cell coordinates rather than a search, which is what lets the shader
+/// weigh a draw from the short list against one from the full list exactly.
+fn light_grid(cells: &[[u32; 3]], dims: [u32; 3], out: &mut Vec<u32>) {
+    out.push(LIGHT_CELL);
+    out.extend(dims);
+    let around = move |c: [u32; 3]| {
+        let span = move |k: usize| c[k].saturating_sub(1)..(c[k] + 2).min(dims[k]);
+        span(2).flat_map(move |z| {
+            span(1).flat_map(move |y| {
+                span(0).map(move |x| ((z * dims[1] + y) * dims[0] + x) as usize)
+            })
+        })
+    };
+    let mut starts = vec![0u32; dims.iter().product::<u32>() as usize + 1];
+    for &c in cells {
+        around(c).for_each(|i| starts[i + 1] += 1);
+    }
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    let mut next = starts.clone();
+    let mut list = vec![0u32; starts[starts.len() - 1] as usize];
+    for (light, &c) in cells.iter().enumerate() {
+        for i in around(c) {
+            list[next[i] as usize] = light as u32;
+            next[i] += 1;
+        }
+    }
+    out.append(&mut starts);
+    out.append(&mut list);
 }
 
 pub struct Pipelines {
@@ -545,6 +595,19 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) -> u32 {
+        let samples = self.sample_passes(encoder, timestamp_writes);
+        self.regrade_passes(encoder);
+        samples
+    }
+
+    /// Take one more sample without grading it. An export looks at the picture
+    /// once, at the end, so bloom and post for every sample on the way there is
+    /// work nobody sees; it owes a [`Self::regrade_passes`] after the last.
+    pub fn sample_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
         let reset = self.stale;
         self.stale = false;
         self.samples = if reset { 1 } else { self.samples.saturating_add(1) };
@@ -575,7 +638,6 @@ impl Renderer {
             pass.set_immediates(0, push);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
-        self.regrade_passes(encoder);
         self.samples
     }
 
@@ -1100,4 +1162,48 @@ fn build_pipelines(
     });
 
     Ok(Pipelines { clouds, trace, bloom, post, blit, converge })
+}
+
+#[cfg(test)]
+mod light_grid_tests {
+    use super::*;
+
+    /// The shader decides whether a light is on a point's list by comparing
+    /// cells, and weighs it by the answer. If the lists ever disagreed with that
+    /// comparison, block lights would come out too bright or too dim.
+    #[test]
+    fn a_cell_lists_exactly_the_lights_within_one_cell_of_it() {
+        let dims = [5u32, 3, 4];
+        let lights = [[0, 0, 0], [4, 2, 3], [2, 1, 2], [2, 1, 2], [0, 2, 3], [3, 0, 1]];
+        // The grid follows the light records, so it must not assume it is first.
+        let mut w = vec![7u32; 9];
+        light_grid(&lights, dims, &mut w);
+        let grid = &w[9..];
+        assert_eq!(grid[..4], [LIGHT_CELL, 5, 3, 4]);
+
+        let cells = (dims[0] * dims[1] * dims[2]) as usize;
+        let (starts, list) = grid[4..].split_at(cells + 1);
+        assert_eq!(starts[cells] as usize, list.len());
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let i = ((z * dims[1] + y) * dims[0] + x) as usize;
+                    let got = &list[starts[i] as usize..starts[i + 1] as usize];
+                    let want: Vec<u32> = (0u32..)
+                        .zip(&lights)
+                        .filter(|(_, l)| (0..3).all(|k| l[k].abs_diff([x, y, z][k]) <= 1))
+                        .map(|(n, _)| n)
+                        .collect();
+                    assert_eq!(got, want, "cell {x},{y},{z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_without_lights_still_has_a_readable_grid() {
+        let mut w = Vec::new();
+        light_grid(&[], [2, 2, 2], &mut w);
+        assert_eq!(w, [LIGHT_CELL, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
 }

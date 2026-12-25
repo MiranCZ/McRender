@@ -128,6 +128,38 @@ fn rand(state: ptr<function, u32>) -> f32 {
     return f32(*state) * 2.3283064e-10;
 }
 
+/// Owen scrambling as a hash (Laine-Karras, Vegdahl's constants), on a value
+/// whose bits are already reversed.
+fn owen_rev(v: u32, seed: u32) -> u32 {
+    var x = v ^ (v * 0x3d20adeau);
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return x;
+}
+
+/// Point `index` of a 2D Sobol sequence, shuffled and scrambled by `seed` (Burley
+/// 2020). White noise clumps and leaves gaps, so its error falls as 1/sqrt(N);
+/// any run of 2^k of these fills the square evenly, and smooth light converges
+/// faster than that. Each seed is an independent sequence, so every use of one
+/// needs its own or the two are correlated.
+fn sobol2(index: u32, seed: u32) -> vec2<f32> {
+    let k = reverseBits(owen_rev(reverseBits(index), seed));
+    // The second dimension's matrix is Pascal's triangle mod 2, which factors
+    // into these five shifts. The first dimension's is the identity.
+    var v = k;
+    v ^= v >> 16u;
+    v ^= (v >> 8u) & 0x00ff00ffu;
+    v ^= (v >> 4u) & 0x0f0f0f0fu;
+    v ^= (v >> 2u) & 0x33333333u;
+    v ^= (v >> 1u) & 0x55555555u;
+    let x = reverseBits(owen_rev(k, pcg(seed ^ 0xa511e9b3u)));
+    let y = reverseBits(owen_rev(v, pcg(seed ^ 0x63d83595u)));
+    // Top 24 bits: a u32 near the top rounds to exactly 1.0 as a float.
+    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) * 5.9604645e-8;
+}
+
 /// The R2 low-discrepancy sequence (Roberts 2018).
 ///
 /// Used for the subpixel offset because white noise converges as 1/sqrt(N) and

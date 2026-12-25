@@ -26,10 +26,9 @@ preview and the finished still.
 
 A 2048x264x2048 window costs 207 MiB on the GPU plus ~75 MiB of framebuffers at
 1080p. At the default two indirect bounces a full sample of everything, fog
-shafts and block lights included, takes 11-24 ms of trace time at 1080p on the
-three default framings — 40-80 fps live, and a 512-sample export in ~18 s. The
-hard cases are a view from inside a forest canopy (62 ms) and a lava cave (91
-ms). Water is dear for its size: a refracted path costs four traces (camera ray,
+shafts and block lights included, takes 10-24 ms of trace time at 1080p on the
+three default framings of a 512-block window — 40-80 fps live. The hard cases
+are a view from inside a forest canopy (52 ms) and a lava cave (76 ms). Water is dear for its size: a refracted path costs four traces (camera ray,
 a sun ray at the surface, the underwater leg, a sun ray at the bed), which is
 still cheaper than a forest pixel's six. The horizon ring adds 0.8 ms to a
 framing that is mostly sky and nothing at all to one pointed at the ground. The
@@ -45,10 +44,19 @@ three times the minimum while the minimum barely moves. `bench` prints both, and
 the gap between them is how contended the run was. All figures are from an RTX
 4060.
 
-Two things keep the march cheap, and both were found by measuring rather than by
+Milliseconds are half of it; the other half is how many samples a clean picture
+takes. Every decision a path makes once per frame draws from its own scrambled
+Sobol sequence rather than from white noise, which costs nothing and reaches the
+same error in about a fifth fewer samples in a landscape. And after its first
+four frames a pixel traces the sun and sky haze one frame in four at four times
+the weight: it was a third of a forest's time and next to none of its noise.
+
+Three things keep the march cheap, and all were found by measuring rather than by
 reading the shader. An empty brick stores the distance to the nearest occupied
 one, so a ray crosses open air in a few jumps instead of one 8-block step at a
 time: 21-28% off the default framings, no extra memory, and the image unchanged.
+Bricks and voxels are marched in one loop rather than two nested ones, so no lane
+of a warp waits for another to leave a brick: 23% off a lava cave.
 And a block light's shadow ray is only sometimes cast where it is unlikely to
 matter; see [Block lights & translucency](#block-lights--translucency).
 
@@ -386,8 +394,8 @@ cave-vine berries by state, and more) are in. The bake collects every emissive
 list (world position + RGB power from the sprite's mean colour; the alpha-ridge
 window carries 22k, almost all cave lava), and every diffuse path vertex
 samples it the way it samples the sun: one shadow ray. The emitter is picked by
-one-sample RIS — eight uniform candidates weighted by `luma * cos / (d² + 0.75)`,
-one survivor — and the estimator cancels so that nothing divides by an unbounded
+one-sample RIS — twelve candidates weighted by `luma * cos / (d² + 0.75)`, one
+survivor — and the estimator cancels so that nothing divides by an unbounded
 per-sample quantity; the distance-squared floor and the two constants below are
 the whole no-firefly story.
 
@@ -396,11 +404,21 @@ bounce in the landscape spent an incoherent ray confirming it could not see one:
 46% of the frame from a forest ridge. So the bake now sends a few dozen rays out
 of each light and stores how far it can be seen, which joins the candidate
 weight (floored at 5%, since a few dozen rays miss narrow openings), and where
-the expected contribution is under 0.02 the shadow ray is cast with
-proportionate odds and divided by them. Neither step can bias the image, and at
-4,096 samples neither does: mean brightness moves by under 0.001% of full scale
-on a day and a dusk ridge, and by 0.025% in a lava cave, where the old fog
-cut-off was dropping light it should have kept. Noise per sample is about level.
+the expected contribution is dim the shadow ray is cast with proportionate odds
+and divided by them. Neither step can bias the image.
+
+What counts as dim is relative: half of what the pixel has averaged so far, and
+0.02 at most. It was a flat 0.02 at first, which cannot be seen on a sunlit hill
+and is most of the picture in a cave, where it cost six times the samples.
+
+The candidates come from two lists. Four are drawn from every light in the
+window and eight from a grid of 16-block cells, each listing the lights in the
+cells around it; a light's weight is divided by how often both lists together
+would have offered it, so the split changes the noise and not the answer. Eight
+draws from seventeen thousand lights had mostly missed the lava next to the
+wall. Together the two changes bring a lava cave to the same error in 10 times
+fewer samples at 64, and 16 times fewer at 256.
+
 Tracing from the light end instead was tried and rejected; `emitter_vis` says why.
 
 Power is calibrated so a glowstone face seen directly and the light it throws
@@ -415,8 +433,7 @@ framing lit almost entirely by the list reads 0.394% display RMSE at 192
 samples and 0.223% at 768 — falling as 1/sqrt(N), no firefly tail. The
 `emissive blocks cast light` toggle and strength slider live under *Block
 lights*; off skips the sampling entirely, and a window with no emitters costs
-nothing. Uniform candidates undersample huge lists (a 10^5-voxel lava ocean
-converges, just noisier); clustering the list is future work.
+nothing.
 
 ## The horizon
 

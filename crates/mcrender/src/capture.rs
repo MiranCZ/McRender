@@ -61,7 +61,10 @@ fn accumulate(gpu: &Gpu, renderer: &mut Renderer, samples: u32) -> Result<()> {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("sample") });
-        renderer.frame_passes(&mut encoder, None);
+        renderer.sample_passes(&mut encoder, None);
+        if i + 1 == samples {
+            renderer.regrade_passes(&mut encoder);
+        }
         gpu.queue.submit([encoder.finish()]);
         // Draining periodically rather than never: a few hundred queued frames
         // is a few hundred frames of command buffers and staging memory held at

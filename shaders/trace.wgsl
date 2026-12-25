@@ -1,4 +1,4 @@
-#import mcrender::common::{Knobs, Frame, pcg, rand, r2, PI, henyey_greenstein, luminance}
+#import mcrender::common::{Knobs, Frame, pcg, rand, r2, sobol2, PI, henyey_greenstein, luminance}
 #import mcrender::sky::{sky_dome, sun_disc, sun_disc_soft, sample_sun, onb, fog_optical_depth,
     fog_inscatter, fog_ambient, fog_sample_distance}
 
@@ -57,6 +57,29 @@ const EMPTY: u32 = 0x80000000u;
 /// The only per-frame state. Kept out of `Knobs` so the reset test stays one
 /// equality comparison against the previous frame's knobs.
 var<immediate> frame: Frame;
+/// Which sequences this pixel draws from, and how far along them it is.
+var<private> smp_pixel: u32;
+var<private> smp_index: u32;
+
+/// What each sequence decides. One number per decision along the path, so that
+/// each is spread evenly over the frames instead of merely at random.
+const DIM_LENS: u32 = 1u;
+const DIM_FOG_GLOW: u32 = 2u;
+const DIM_FOG_SKY_T: u32 = 3u;
+const DIM_FOG_SKY: u32 = 4u;
+/// One per volumetric sample.
+const DIM_FOG_SUN_T: u32 = 16u;
+const DIM_FOG_SUN: u32 = 32u;
+/// Three per vertex, `depth * 4` apart: the sun, the bounce, the water coin.
+const DIM_PATH: u32 = 64u;
+/// One per translucent surface passed.
+const DIM_PANE: u32 = 96u;
+
+/// This frame's point of sequence `dim`. Only for decisions made at most once a
+/// frame; anything drawn in a loop takes `rand` instead.
+fn draw2(dim: u32) -> vec2<f32> {
+    return sobol2(smp_index, pcg(smp_pixel ^ (dim * 0x9e3779b9u)));
+}
 
 // Must match atlas.rs.
 const CELL: f32 = 64.0;
@@ -634,10 +657,11 @@ fn probe_voxel(
 // Traversal
 // ---------------------------------------------------------------------------
 
-fn brick_offset(b: vec3<i32>) -> u32 {
-    if (any(b < vec3<i32>(0)) || any(vec3<u32>(b) >= vol.brick_dims)) { return EMPTY | 1u; }
-    let u = vec3<u32>(b);
-    return brick_index[(u.z * vol.brick_dims.y + u.y) * vol.brick_dims.x + u.x];
+/// The axis whose crossing comes first, as a mask with one bit set.
+fn next_axis(t: vec3<f32>) -> vec3<bool> {
+    let x = t.x < t.y && t.x < t.z;
+    let y = !x && t.y < t.z;
+    return vec3<bool>(x, y, !x && !y);
 }
 
 // Must match voxel_bit() in brick.rs: z-major within the brick.
@@ -721,6 +745,12 @@ fn face_rgba(face: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
 /// component the nudge did not cross the boundary, the cell never changed, and
 /// the ray stalled for its whole step budget. Integer state cannot stall.
 ///
+/// The two levels share one loop rather than nesting, and the surface test waits
+/// outside it. Lanes of a warp run in lockstep, so with a loop inside a loop the
+/// rays still in open air sat idle while their neighbours picked through a brick;
+/// here every lane takes a step of its own kind each time round. The image is
+/// the same and a lava cave takes a quarter less time.
+///
 /// The shell mask alone is a sufficient occupancy structure: a DDA enters every
 /// cell along the ray, so a ray arriving from outside always meets a voxel a ray
 /// could reach on the face it crossed -- a shell voxel by definition. That holds
@@ -777,155 +807,153 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
     let b_delta = select(8.0 / safe, vec3<f32>(FAR), flat);
     let v_delta = select(1.0 / safe, vec3<f32>(FAR), flat);
 
-    // Starting inside gives no entry face; starting outside, the volume's own.
     var normal = select(enter.normal, vec3<f32>(0.0), enter.t <= 0.0);
     var steps = 0u;
+    var off = EMPTY | 1u;
+    var base = vec3<i32>(0);
+    var cell = vec3<i32>(0);
+    var v_tmax = vec3<f32>(0.0);
+    var vt = t;
+    var vn = normal;
+    var in_vox = false;
+    var leaving = false;
+    // The normal of a face crossed along each axis.
+    let facing = -vec3<f32>(sd);
 
     loop {
-        // Past the exit the ray has genuinely left; only a break on the step
-        // budget with the volume still ahead is an exhaustion.
-        if (t > t_exit) { break; }
-        if (steps >= max_steps) {
-            out.exhausted = true;
-            break;
-        }
-
-        let off = brick_offset(bcell);
-        if ((off & EMPTY) == 0u) {
-            let base = bcell * 8;
-            // Entry cell, clamped into the brick so float error at the face
-            // cannot place it outside.
-            var cell = clamp(
-                vec3<i32>(floor(ro + rd * t)),
-                base,
-                base + vec3<i32>(7),
-            );
-            var v_tmax = select((vec3<f32>(cell + ahead) - ro) * inv, vec3<f32>(FAR), flat);
-            var vt = t;
-            var vn = normal;
-
-            // At most 3 * 8 cells cross a brick along any direction.
-            for (var k = 0u; k < 24u; k++) {
+        // March to the next voxel with something in it.
+        var found = false;
+        loop {
+            if (in_vox) {
                 steps += 1u;
-                let local = vec3<u32>(cell - base);
-                if (shell_set(off, local)) {
-                    let id = shell_material(off, local);
-                    // A model is a list of surfaces, so a rejected one is not
-                    // the end of the block. Only a failed alpha test comes back
-                    // round, and an element shows a ray at most one face, so a
-                    // plain cube never goes round twice however clear its art.
-                    var t_min = 0.0;
-                    let tries = min(MAX_MODEL_HITS, mat_elem_count(id));
-                    for (var hits = 0u; hits < tries; hits++) {
-                        let p = probe_voxel(id, cell, ro, rd, vt, vn, t_min);
-                        if (!p.hit || p.t > max_t) { break; }
-                        // Flags are fetched only for hits, so rays through
-                        // waterless terrain pay nothing for the skip test.
-                        let mf = mat_flags(id);
-                        // A skipped water voxel is not a hit; the axis step
-                        // below carries the ray on to whatever is beyond.
-                        var opaque = !(skip_water && (mf & FLAG_WATER) != 0u);
-                        // A shadow ray filters through translucent art instead
-                        // of stopping at it. Frame-line texels at full alpha
-                        // stay solid matter and block.
-                        if (opaque && shadow && (mf & FLAG_WATER) == 0u
-                            && mat_alpha_mode(id) == ALPHA_TRANSLUCENT) {
-                            let c = face_rgba(p.face, p.uv, lod_for(p.t));
-                            if (c.a < OPAQUE_ALPHA) {
-                                out.tint *= mix(vec3<f32>(1.0), c.rgb, c.a);
-                                opaque = luminance(out.tint) < MIN_SHADOW_T;
-                            }
-                        }
-                        // A cut-out sprite only occupies part of its face; where
-                        // it is transparent the ray must carry on, which is what
-                        // makes a canopy read as leaves rather than as boxes.
-                        if (opaque && cutout && (mf & FLAG_CUTOUT) != 0u) {
-                            let c = face_rgba(p.face, p.uv, lod_for(p.t));
-                            opaque = c.a >= knobs.alpha_cutoff;
-                            // An opaque-enough leaf texel filters a shadow ray
-                            // instead of ending it: canopy interiors stay lit
-                            // and forest-floor shadow reads green, not black.
-                            // ~0.1 transmittance per leaf, so the floor ends
-                            // the march after two.
-                            if (opaque && shadow && (mf & FLAG_THIN) != 0u
-                                && knobs.leaf_transmission > 0.0) {
-                                let leaf = c.rgb
-                                    * biome_tint(mat_tint_source(id), id, ro_w + rd * p.t);
-                                out.tint *= knobs.leaf_transmission * leaf;
-                                opaque = luminance(out.tint) < MIN_SHADOW_T;
-                            }
-                        }
-                        if (opaque) {
-                            out.material = id;
-                            out.normal = p.normal;
-                            out.t = p.t;
-                            out.uv = p.uv;
-                            out.dir = p.dir;
-                            out.face = p.face;
-                            out.steps = steps;
-                            return out;
-                        }
-                        t_min = p.t;
+                if (shell_set(off, vec3<u32>(cell - base))) {
+                    found = true;
+                    break;
+                }
+            } else {
+                if (leaving) {
+                    // Every brick nearer than the stored distance is empty, so
+                    // cross them in one jump: up to the last of them here, and
+                    // out of it by the ordinary step below. Each axis advances
+                    // by as many faces as it would have crossed on the way,
+                    // which leaves the DDA in exactly the state walking there
+                    // would have.
+                    if ((off & EMPTY) != 0u && (off & ~EMPTY) > 1u) {
+                        let reach = f32((off & ~EMPTY) - 1u);
+                        let leave = b_tmax + b_delta * reach;
+                        let t_out = min(leave.x, min(leave.y, leave.z));
+                        let n = clamp(ceil((t_out - b_tmax) / b_delta), vec3<f32>(0.0), vec3<f32>(reach));
+                        bcell += sd * vec3<i32>(n);
+                        b_tmax += b_delta * n;
                     }
+                    steps += 1u;
+                    let axis = next_axis(b_tmax);
+                    t = min(b_tmax.x, min(b_tmax.y, b_tmax.z));
+                    b_tmax = select(b_tmax, b_tmax + b_delta, axis);
+                    bcell = select(bcell, bcell + sd, axis);
+                    normal = select(vec3<f32>(0.0), facing, axis);
+                    // Once the march leaves the volume it cannot re-enter. A
+                    // negative cell wraps to a huge one, so this covers both ends.
+                    if (any(vec3<u32>(bcell) >= bdims)) { break; }
                 }
-                if (v_tmax.x < v_tmax.y && v_tmax.x < v_tmax.z) {
-                    vt = v_tmax.x;
-                    v_tmax.x += v_delta.x;
-                    cell.x += sd.x;
-                    vn = vec3<f32>(-f32(sd.x), 0.0, 0.0);
-                } else if (v_tmax.y < v_tmax.z) {
-                    vt = v_tmax.y;
-                    v_tmax.y += v_delta.y;
-                    cell.y += sd.y;
-                    vn = vec3<f32>(0.0, -f32(sd.y), 0.0);
-                } else {
-                    vt = v_tmax.z;
-                    v_tmax.z += v_delta.z;
-                    cell.z += sd.z;
-                    vn = vec3<f32>(0.0, 0.0, -f32(sd.z));
+                // Past the exit the ray has genuinely left; only running out of
+                // steps with the volume still ahead is an exhaustion.
+                if (t > t_exit) { break; }
+                if (steps >= max_steps) {
+                    out.exhausted = true;
+                    break;
                 }
-                if (any(cell < base) || any(cell > base + vec3<i32>(7))) { break; }
+                let bc = vec3<u32>(bcell);
+                off = brick_index[(bc.z * vol.brick_dims.y + bc.y) * vol.brick_dims.x + bc.x];
+                leaving = true;
+                if ((off & EMPTY) == 0u) {
+                    base = bcell * 8;
+                    // Clamped into the brick so float error at the face cannot
+                    // place the entry cell outside it.
+                    cell = clamp(vec3<i32>(floor(ro + rd * t)), base, base + vec3<i32>(7));
+                    v_tmax = select((vec3<f32>(cell + ahead) - ro) * inv, vec3<f32>(FAR), flat);
+                    vt = t;
+                    vn = normal;
+                    in_vox = true;
+                }
+                continue;
             }
-        }
-
-        // Every brick nearer than the stored distance is empty, so cross them in
-        // one jump: up to the last of them here, and out of it by the ordinary
-        // step below. Each axis advances by as many faces as it would have
-        // crossed on the way, which leaves the DDA in exactly the state walking
-        // there would have.
-        if ((off & EMPTY) != 0u && (off & ~EMPTY) > 1u) {
-            let reach = f32((off & ~EMPTY) - 1u);
-            let leave = b_tmax + b_delta * reach;
-            let t_out = min(leave.x, min(leave.y, leave.z));
-            let n = clamp(ceil((t_out - b_tmax) / b_delta), vec3<f32>(0.0), vec3<f32>(reach));
-            bcell += sd * vec3<i32>(n);
-            b_tmax += b_delta * n;
-        }
-
-        // Advance one brick. This always changes bcell, so the loop must progress.
-        steps += 1u;
-        if (b_tmax.x < b_tmax.y && b_tmax.x < b_tmax.z) {
-            t = b_tmax.x;
-            b_tmax.x += b_delta.x;
-            bcell.x += sd.x;
-            normal = vec3<f32>(-f32(sd.x), 0.0, 0.0);
-        } else if (b_tmax.y < b_tmax.z) {
-            t = b_tmax.y;
-            b_tmax.y += b_delta.y;
-            bcell.y += sd.y;
-            normal = vec3<f32>(0.0, -f32(sd.y), 0.0);
-        } else {
-            t = b_tmax.z;
-            b_tmax.z += b_delta.z;
-            bcell.z += sd.z;
-            normal = vec3<f32>(0.0, 0.0, -f32(sd.z));
+            let axis = next_axis(v_tmax);
+            vt = min(v_tmax.x, min(v_tmax.y, v_tmax.z));
+            v_tmax = select(v_tmax, v_tmax + v_delta, axis);
+            cell = select(cell, cell + sd, axis);
+            vn = select(vec3<f32>(0.0), facing, axis);
+            in_vox = all((cell >> vec3<u32>(3u)) == bcell);
         }
         out.steps = steps;
+        if (!found) { return out; }
 
-        // Once the brick march leaves the volume it cannot re-enter.
-        if (any(bcell < vec3<i32>(0)) || any(vec3<u32>(max(bcell, vec3<i32>(0))) >= bdims)) {
-            break;
+        let local = vec3<u32>(cell - base);
+        let id = shell_material(off, local);
+        // A model is a list of surfaces, so a rejected one is not
+        // the end of the block. Only a failed alpha test comes back
+        // round, and an element shows a ray at most one face, so a
+        // plain cube never goes round twice however clear its art.
+        var t_min = 0.0;
+        let tries = min(MAX_MODEL_HITS, mat_elem_count(id));
+        for (var hits = 0u; hits < tries; hits++) {
+            let p = probe_voxel(id, cell, ro, rd, vt, vn, t_min);
+            if (!p.hit || p.t > max_t) { break; }
+            // Flags are fetched only for hits, so rays through
+            // waterless terrain pay nothing for the skip test.
+            let mf = mat_flags(id);
+            // A skipped water voxel is not a hit; the axis step
+            // below carries the ray on to whatever is beyond.
+            var opaque = !(skip_water && (mf & FLAG_WATER) != 0u);
+            // A shadow ray filters through translucent art instead
+            // of stopping at it. Frame-line texels at full alpha
+            // stay solid matter and block.
+            if (opaque && shadow && (mf & FLAG_WATER) == 0u
+                && mat_alpha_mode(id) == ALPHA_TRANSLUCENT) {
+                let c = face_rgba(p.face, p.uv, lod_for(p.t));
+                if (c.a < OPAQUE_ALPHA) {
+                    out.tint *= mix(vec3<f32>(1.0), c.rgb, c.a);
+                    opaque = luminance(out.tint) < MIN_SHADOW_T;
+                }
+            }
+            // A cut-out sprite only occupies part of its face; where
+            // it is transparent the ray must carry on, which is what
+            // makes a canopy read as leaves rather than as boxes.
+            if (opaque && cutout && (mf & FLAG_CUTOUT) != 0u) {
+                let c = face_rgba(p.face, p.uv, lod_for(p.t));
+                opaque = c.a >= knobs.alpha_cutoff;
+                // An opaque-enough leaf texel filters a shadow ray
+                // instead of ending it: canopy interiors stay lit
+                // and forest-floor shadow reads green, not black.
+                // ~0.1 transmittance per leaf, so the floor ends
+                // the march after two.
+                if (opaque && shadow && (mf & FLAG_THIN) != 0u
+                    && knobs.leaf_transmission > 0.0) {
+                    let leaf = c.rgb
+                        * biome_tint(mat_tint_source(id), id, ro_w + rd * p.t);
+                    out.tint *= knobs.leaf_transmission * leaf;
+                    opaque = luminance(out.tint) < MIN_SHADOW_T;
+                }
+            }
+            if (opaque) {
+                out.material = id;
+                out.normal = p.normal;
+                out.t = p.t;
+                out.uv = p.uv;
+                out.dir = p.dir;
+                out.face = p.face;
+                out.steps = steps;
+                return out;
+            }
+            t_min = p.t;
         }
+
+        let axis = next_axis(v_tmax);
+        vt = min(v_tmax.x, min(v_tmax.y, v_tmax.z));
+        v_tmax = select(v_tmax, v_tmax + v_delta, axis);
+        cell = select(cell, cell + sd, axis);
+        vn = select(vec3<f32>(0.0), facing, axis);
+        in_vox = all((cell >> vec3<u32>(3u)) == bcell);
     }
     return out;
 }
@@ -1307,8 +1335,11 @@ fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>) -> vec
 // ---------------------------------------------------------------------------
 
 const EM_STRIDE: u32 = 8u;
-const EM_CANDIDATES: u32 = 8u;
-const FOG_CANDIDATES: u32 = 8u;
+/// Candidates drawn from every light in the window, then from the short list of
+/// lights near the point being lit.
+const EM_FAR: u32 = 4u;
+const EM_NEAR: u32 = 8u;
+const EM_CANDIDATES: u32 = EM_FAR + EM_NEAR;
 
 /// Distance-squared floor, in blocks^2. This is the whole no-firefly story for
 /// block lights: it caps every RIS weight at luma/floor and the geometry term
@@ -1319,17 +1350,72 @@ const EM_D2_FLOOR: f32 = 0.75;
 /// `emitter_open`.
 const EM_OPEN_MIN: f32 = 0.05;
 /// Expected contribution, in scene radiance, below which a block light's shadow
-/// ray is only sometimes cast. For scale: a sunlit white surface sits near 3, the
-/// sky between 0.1 and 1, and the grade maps 0.3 to mid grey.
+/// ray is only sometimes cast, for a pixel nothing is known about yet. For scale:
+/// a sunlit white surface sits near 3, the sky between 0.1 and 1, and the grade
+/// maps 0.3 to mid grey.
 ///
 /// This is the cost gate that matters. Every lane in a warp picks a different
 /// light, so these rays are incoherent where the sun's are parallel: over a
 /// landscape with 40k cave-lava emitters they were nearly half the frame, spent
 /// confirming that a cave cannot be seen from a treetop.
+///
+/// It is only a starting point because a fixed threshold is wrong underground:
+/// 0.02 is invisible on a sunlit hill and most of the picture in a cave, where
+/// skipping those rays cost six times the samples. See `dim_light`.
 const EM_ROULETTE: f32 = 0.02;
+const EM_DIM_SHARE: f32 = 0.5;
 
 fn emitter_count() -> u32 {
     return emitters[0];
+}
+
+/// The lights near a point: where its short list starts, how many are on it,
+/// and the grid cell it was read for. See `light_grid` in renderer.rs.
+struct Near {
+    first: u32,
+    count: u32,
+    cell: vec3<i32>,
+}
+
+fn light_cell(p: vec3<f32>) -> vec3<i32> {
+    let size = f32(emitters[1u + emitter_count() * EM_STRIDE]);
+    return vec3<i32>(floor((p - vec3<f32>(vol.min)) / size));
+}
+
+fn lights_near(p: vec3<f32>) -> Near {
+    let head = 1u + emitter_count() * EM_STRIDE;
+    let dims = vec3<u32>(emitters[head + 1u], emitters[head + 2u], emitters[head + 3u]);
+    var out: Near;
+    out.first = 0u;
+    out.count = 0u;
+    out.cell = light_cell(p);
+    // A negative coordinate wraps to a huge one, so one test covers both ends.
+    let c = vec3<u32>(out.cell);
+    if (any(c >= dims)) { return out; }
+    let i = head + 4u + (c.z * dims.y + c.y) * dims.x + c.x;
+    let list = head + 5u + dims.x * dims.y * dims.z;
+    out.first = list + emitters[i];
+    out.count = emitters[i + 1u] - emitters[i];
+    return out;
+}
+
+/// Candidate `i`: the first few from the whole list, the rest from the short one.
+fn draw_light(near: Near, i: u32, u: f32) -> u32 {
+    if (i < EM_FAR || near.count == 0u) {
+        let count = emitter_count();
+        return min(u32(u * f32(count)), count - 1u);
+    }
+    return emitters[near.first + min(u32(u * f32(near.count)), near.count - 1u)];
+}
+
+/// How many times this light is expected among a point's candidates, which is
+/// what its weight is divided by. A near light can come off either list, and
+/// counting both ways is what keeps the split from biasing anything.
+fn draw_rate(near: Near, light: vec3<f32>) -> f32 {
+    let everywhere = 1.0 / f32(emitter_count());
+    if (near.count == 0u) { return f32(EM_CANDIDATES) * everywhere; }
+    let is_near = all(abs(light_cell(light) - near.cell) <= vec3<i32>(1));
+    return f32(EM_FAR) * everywhere + select(0.0, f32(EM_NEAR) / f32(near.count), is_near);
 }
 
 fn emitter_pos(i: u32) -> vec3<f32> {
@@ -1372,8 +1458,13 @@ fn emitter_open(i: u32, d2: f32) -> f32 {
 /// odds, so wherever rays are being skipped the most a surviving one can add is
 /// EM_ROULETTE / EM_OPEN_MIN; where none are, it is 1 / EM_OPEN_MIN times what
 /// was expected. Both are constants, which is what the no-firefly contract asks.
+/// The threshold for this pixel: a share of how bright it has turned out so far,
+/// up to EM_ROULETTE. Reading the past is safe because it only moves the odds,
+/// and every ray is weighted by the odds it was cast at.
+var<private> dim_light: f32;
+
 fn emitter_odds(expected: f32) -> f32 {
-    return clamp(expected / EM_ROULETTE, 1e-6, 1.0);
+    return clamp(expected / dim_light, 1e-6, 1.0);
 }
 
 /// How much of a block light reaches `p`, starting a hair along the ray so the
@@ -1397,12 +1488,14 @@ fn emitter_vis(light: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
 
 /// One-sample RIS over the light list at a diffuse vertex.
 ///
-/// Candidates are drawn uniformly; the target weight w = luma * cos / (d2 +
-/// floor) is the unshadowed contribution with the colour collapsed to a scalar.
-/// The estimator f(y)/w(y) * (N/M) * sum(w) then cancels everything geometric:
-/// f/w is albedo * V * (P/luma) / pi, every factor bounded, and (N/M) * sum(w)
-/// is bounded by N * luma_max / floor -- a constant of the scene, not of any
-/// sample. Nothing divides by a small pdf, which is what keeps block lights
+/// Candidates come from two lists, every light and the nearby ones; the target
+/// weight w = luma * cos / (d2 + floor) is the unshadowed contribution with the
+/// colour collapsed to a scalar, and `rate` is how many times that light was
+/// expected among the candidates. The estimator f(y)/w(y) * sum(w/rate) then
+/// cancels everything geometric: f/w is albedo * V * (P/luma) / pi, every factor
+/// bounded, and since every light can come off the full list, sum(w/rate) is
+/// bounded by a multiple of N * luma_max / floor -- a constant of the scene, not
+/// of any sample. Nothing divides by a small pdf, which is what keeps block lights
 /// inside the same no-firefly contract the sun sampling has.
 ///
 /// The voxel stands in as an isotropic emitter of unit projected area at its
@@ -1426,12 +1519,14 @@ fn sample_emitters(
     var cum = array<f32, EM_CANDIDATES>();
     var idx = array<u32, EM_CANDIDATES>();
     var w_sum = 0.0;
+    let near = lights_near(p);
     for (var i = 0u; i < EM_CANDIDATES; i++) {
-        let j = min(u32(rand(seed) * f32(count)), count - 1u);
-        let d = emitter_pos(j) - p;
+        let j = draw_light(near, i, rand(seed));
+        let light = emitter_pos(j);
+        let d = light - p;
         let d2 = dot(d, d) + EM_D2_FLOOR;
         let cosr = max(dot(n, d * inverseSqrt(d2)), 0.0);
-        w_sum += emitter_luma(j) * cosr / d2 * emitter_open(j, d2);
+        w_sum += emitter_luma(j) * cosr / d2 * emitter_open(j, d2) / draw_rate(near, light);
         cum[i] = w_sum;
         idx[i] = j;
     }
@@ -1459,7 +1554,7 @@ fn sample_emitters(
     // The weight carried the odds of being visible, so this is the brightness to
     // expect of the pick; dividing those odds back out is what it adds if it is.
     let expected = alb * ratio
-        * (w_sum * f32(count) / (f32(EM_CANDIDATES) * PI))
+        * (w_sum / PI)
         * knobs.emissive_intensity;
     let odds = emitter_odds(luminance(expected) * scale);
     if (rand(seed) >= odds) {
@@ -1487,6 +1582,9 @@ const VOL_SHADOW_DIST: f32 = 512.0;
 /// the direction the analytic term already errs in.
 const VOL_SKY_DIST: f32 = 192.0;
 
+/// Frames between two traces of the haze at one pixel, once past the first few.
+const HAZE_EVERY: u32 = 4u;
+
 /// One-sample RIS over the light list at a point in the medium.
 ///
 /// The surface estimator with the cosine taken out and the phase function put in
@@ -1509,15 +1607,17 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
         return vec3<f32>(0.0);
     }
 
-    var cum = array<f32, FOG_CANDIDATES>();
-    var idx = array<u32, FOG_CANDIDATES>();
+    var cum = array<f32, EM_CANDIDATES>();
+    var idx = array<u32, EM_CANDIDATES>();
     var w_sum = 0.0;
-    for (var i = 0u; i < FOG_CANDIDATES; i++) {
-        let j = min(u32(rand(seed) * f32(count)), count - 1u);
-        let d = emitter_pos(j) - p;
+    let near = lights_near(p);
+    for (var i = 0u; i < EM_CANDIDATES; i++) {
+        let j = draw_light(near, i, rand(seed));
+        let light = emitter_pos(j);
+        let d = light - p;
         let d2 = dot(d, d) + EM_D2_FLOOR;
         let ph = henyey_greenstein(knobs.fog_g, dot(rd, d * inverseSqrt(d2)));
-        w_sum += emitter_luma(j) * ph / d2 * emitter_open(j, d2);
+        w_sum += emitter_luma(j) * ph / d2 * emitter_open(j, d2) / draw_rate(near, light);
         cum[i] = w_sum;
         idx[i] = j;
     }
@@ -1527,8 +1627,8 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
     }
 
     let u = rand(seed) * w_sum;
-    var pick = idx[FOG_CANDIDATES - 1u];
-    for (var i = 0u; i < FOG_CANDIDATES; i++) {
+    var pick = idx[EM_CANDIDATES - 1u];
+    for (var i = 0u; i < EM_CANDIDATES; i++) {
         if (u <= cum[i]) {
             pick = idx[i];
             break;
@@ -1537,7 +1637,7 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
 
     let ratio = emitter_power(pick) / emitter_luma(pick);
     let expected = ratio
-        * (w_sum * f32(count) / f32(FOG_CANDIDATES))
+        * w_sum
         * knobs.emissive_intensity;
     // `scale` carries the rest of what the caller will multiply in, so this is
     // the brightness to expect on screen. The ray is the expensive part, and
@@ -1584,6 +1684,9 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
 /// with anything in it: a cave has no sky and no sun, and lava lighting the air
 /// above it is the whole look.
 ///
+/// The two halves are separate functions because they need rays at different
+/// rates: `fog_glow` is the block lights, `fog_haze` the sky and the sun.
+///
 /// Every ray here is averaged by the accumulation buffer, the same mechanism
 /// that turns one sun sample into a penumbra and one lens sample into a circle
 /// of confusion. Only the sun gets `volumetric_samples` of them: a shaft edge is
@@ -1592,19 +1695,10 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
 /// frame however many samples are asked for, because both are smooth fields --
 /// spending the sun's budget on them measured 10% more frame time for 5% less
 /// noise at four samples, which is the wrong side of that trade.
-fn volumetric_inscatter(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, tau: f32, seed: ptr<function, u32>) -> vec3<f32> {
-    let n = knobs.volumetric_samples;
-    // A sample landing exactly on the surface the ray ended at would start its
-    // shadow ray inside that surface; a centimetre short keeps it in open air.
-    let span = max(t_max - 0.01, 0.0);
-    // The disc centre, not the sampled direction: half a degree cannot move a
-    // phase function, and using the sample would only add variance.
-    let phase = henyey_greenstein(knobs.fog_g, dot(rd, knobs.sun_dir));
-    // A sun below the horizon has no beam to scatter, which is the one place
-    // shafts differ from the analytic lobe by more than shadowing.
-    let sun_up = knobs.sun_dir.y > 0.0;
-    let lights_on = knobs.emissive_intensity > 0.0 && emitter_count() > 0u;
-
+fn fog_glow(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32, seed: ptr<function, u32>) -> vec3<f32> {
+    if (knobs.emissive_intensity <= 0.0 || emitter_count() == 0u) {
+        return vec3<f32>(0.0);
+    }
     // One block-light sample per pixel per frame whatever the sample count, at
     // its own draw from the same distribution. Its ray is the expensive one in
     // here -- an emitter sits in the terrain, so the ray runs *along* geometry
@@ -1616,16 +1710,23 @@ fn volumetric_inscatter(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, tau: f32, seed
     // loop makes every warp pay for every iteration anyway -- measured, and it
     // saved a twentieth of what moving it out did.
     let fac = 1.0 - exp(-tau);
-    var glow = vec3<f32>(0.0);
-    if (lights_on) {
-        let pg = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, rand(seed));
-        glow = fog_emitters(pg, rd, fac * luminance(knobs.fog_tint), seed);
-    }
+    let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, draw2(DIM_FOG_GLOW).x);
+    return knobs.fog_tint * fac * fog_emitters(p, rd, fac * luminance(knobs.fog_tint), seed);
+}
+
+fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
+    let n = knobs.volumetric_samples;
+    // The disc centre, not the sampled direction: half a degree cannot move a
+    // phase function, and using the sample would only add variance.
+    let phase = henyey_greenstein(knobs.fog_g, dot(rd, knobs.sun_dir));
+    // A sun below the horizon has no beam to scatter, which is the one place
+    // shafts differ from the analytic lobe by more than shadowing.
+    let sun_up = knobs.sun_dir.y > 0.0;
 
     // Cosine-weighted about straight up, which is how a horizontal receiver
     // weighs the dome and what keeps an open field at one.
-    let ps = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, rand(seed));
-    let s = vec2<f32>(rand(seed), rand(seed));
+    let ps = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, draw2(DIM_FOG_SKY_T).x);
+    let s = draw2(DIM_FOG_SKY);
     let r = sqrt(s.x);
     let phi = 2.0 * PI * s.y;
     let up = vec3<f32>(r * cos(phi), sqrt(max(1.0 - s.x, 0.0)), r * sin(phi));
@@ -1638,9 +1739,9 @@ fn volumetric_inscatter(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, tau: f32, seed
             // Stratified over the cdf: sample i owns [i/n, (i+1)/n), so two
             // samples cannot land on top of each other the way two uniform draws
             // can.
-            let u = (f32(i) + rand(seed)) / f32(n);
+            let u = (f32(i) + draw2(DIM_FOG_SUN_T + i).x) / f32(n);
             let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, u);
-            let ldir = sample_sun(knobs, vec2<f32>(rand(seed), rand(seed)));
+            let ldir = sample_sun(knobs, draw2(DIM_FOG_SUN + i));
             lit += shadow_vis(trace(p, ldir, VOL_SHADOW_DIST, 512u, true, false, true));
         }
         lit /= f32(n);
@@ -1648,8 +1749,7 @@ fn volumetric_inscatter(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, tau: f32, seed
 
     let e_sun = PI * knobs.sun_intensity * knobs.sun_color;
     return (knobs.fog_tint * e_sun * (phase * knobs.volumetric_intensity) * lit
-        + fog_ambient(knobs, rd) * open
-        + knobs.fog_tint * glow) * fac;
+        + fog_ambient(knobs, rd) * open) * (1.0 - exp(-tau));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -1668,11 +1768,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32(pcg(pixel * 2246822519u + 1u)) * 2.3283064e-10,
     );
     let jitter = fract(r2(frame.index) + rot);
-    // The sun sample is white noise rather than the same sequence: reusing it
+    // The sun sample has a sequence of its own rather than this one: reusing it
     // would lock the shadow ray's direction to the subpixel offset, and a
     // penumbra would inherit the subpixel pattern as banding.
     var seed = pcg(pixel * 747796405u ^ pcg(frame.index * 2891336453u + 7u));
-    let sun_u = vec2<f32>(rand(&seed), rand(&seed));
+    smp_pixel = pcg(pixel);
+    smp_index = frame.index;
+    let sun_u = draw2(DIM_PATH);
+    dim_light = EM_ROULETTE;
+    if (frame.reset == 0u) {
+        let so_far = luminance(accum[pixel].rgb) / max(accum[pixel].a, 1.0);
+        dim_light = clamp(so_far * EM_DIM_SHARE, 1e-4, EM_ROULETTE);
+    }
 
     let uv = (vec2<f32>(gid.xy) + jitter) / vec2<f32>(dims);
     let aspect = f32(dims.x) / f32(dims.y);
@@ -1689,8 +1796,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // that turns one sun sample into a penumbra. The guard keeps the
         // divide sane for grazing rays at absurd fovs.
         let fp = ro + rd * (knobs.dof_focus / max(dot(rd, knobs.cam_fwd), 0.05));
-        let r = knobs.dof_aperture * sqrt(rand(&seed));
-        let phi = 2.0 * PI * rand(&seed);
+        let lens = draw2(DIM_LENS);
+        let r = knobs.dof_aperture * sqrt(lens.x);
+        let phi = 2.0 * PI * lens.y;
         ro += knobs.cam_right * (r * cos(phi)) + knobs.cam_up * (r * sin(phi));
         rd = normalize(fp - ro);
     }
@@ -1874,7 +1982,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             var su = sun_u;
             if (depth > 0u) {
-                su = vec2<f32>(rand(&seed), rand(&seed));
+                su = draw2(DIM_PATH + depth * 4u);
             }
             let ldir = sample_sun(knobs, su);
 
@@ -1905,7 +2013,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
 
                 let f = F0_WATER + (1.0 - F0_WATER) * pow(1.0 - max(dot(-dir, nw), 0.0), 5.0);
-                if (rand(&seed) < f) {
+                if (draw2(DIM_PATH + depth * 4u + 2u).x < f) {
                     // Reflect, chosen with probability f and weighted 1/f:
                     // the throughput is exactly unchanged.
                     var rdir = reflect(dir, nw);
@@ -1979,7 +2087,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     filters += 1u;
                     if (filters > MAX_FILTER_EVENTS) { break; }
                     let fr = F0_GLASS + (1.0 - F0_GLASS) * pow(1.0 - abs(dot(dir, n)), 5.0);
-                    if (rand(&seed) < fr) {
+                    if (draw2(DIM_PANE + filters).x < fr) {
                         // Mirror, chosen with probability fr and weighted 1/fr:
                         // the throughput is exactly unchanged. Glass gets the
                         // same glitter path water has.
@@ -2082,7 +2190,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 thru /= q;
             }
 
-            let u = vec2<f32>(rand(&seed), rand(&seed));
+            let u = draw2(DIM_PATH + depth * 4u + 1u);
             let r = sqrt(u.x);
             let phi = 2.0 * PI * u.y;
             let m = onb(n);
@@ -2127,7 +2235,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (knobs.volumetric_samples == 0u || tau <= 1e-4) {
             color += fog_inscatter(knobs, rd) * (1.0 - tr);
         } else {
-            color += volumetric_inscatter(ro, rd, fog_t, tau, &seed);
+            // A sample landing exactly on the surface the ray ended at would
+            // start its shadow ray inside that surface; a centimetre short keeps
+            // it in open air.
+            let span = max(fog_t - 0.01, 0.0);
+            color += fog_glow(ro, rd, span, tau, &seed);
+            // Haze is smooth and dim, and tracing it every frame was a third of
+            // a forest's cost for next to none of its noise. So after the first
+            // few frames, which are all a moving camera ever shows, each tile
+            // traces it one frame in four at four times the weight. Whole tiles,
+            // because a warp is as slow as its busiest lane.
+            var weight = 1.0;
+            if (frame.index >= HAZE_EVERY) {
+                let tile = pcg((gid.x >> 3u) + (gid.y >> 3u) * 4099u);
+                let turn = (frame.index + tile) % HAZE_EVERY == 0u;
+                weight = select(0.0, f32(HAZE_EVERY), turn);
+                // Consecutive points for the frames that do trace, or the
+                // sequence loses its even spread.
+                smp_index = HAZE_EVERY - 1u + frame.index / HAZE_EVERY;
+            }
+            if (weight > 0.0) {
+                color += fog_haze(ro, rd, span, tau) * weight;
+            }
         }
     }
 
