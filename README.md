@@ -1,3 +1,5 @@
+**This whole project is fully vibecoded as a side-project with no warranty**
+
 # McRender
 
 A path tracer for Minecraft landscapes. It turns a world into the kind of
