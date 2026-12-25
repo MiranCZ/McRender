@@ -1,0 +1,15 @@
+/target
+.idea/
+.vscode/
+
+# Generated worlds and everything pregen.sh downloads. Contains Mojang jars and
+# extracted assets: fetched onto this machine only, never redistributed.
+/worlds
+/assets/blocks
+/assets/generated
+/renders
+
+# `scenic` names its output after the seed and writes it here by default. Renders
+# are made of Mojang's textures, so they stay out for the same reason /renders does;
+# the two in docs/images are there on purpose, to show what this makes.
+/scenic-*.png

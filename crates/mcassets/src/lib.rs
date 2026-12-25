@@ -1,0 +1,586 @@
+//! Compile the official client jar into the flat tables the renderer consumes.
+//!
+//! One call does the whole chain: find the user's own client jar, unpack the
+//! ~5,300 files that matter, decode every block sprite, pack an atlas, walk every
+//! blockstate through its model tree, and emit one material
+//! record per distinct rendered state. Nothing downstream ever parses JSON.
+//!
+//! No Mojang byte is downloaded or redistributed. The jar is the one the player's
+//! launcher installed, unpacked into a gitignored cache on this machine.
+
+pub mod atlas;
+pub mod biome;
+pub mod jar;
+pub mod geom;
+pub mod material;
+pub mod model;
+pub mod sprite;
+
+use anyhow::{Context, Result};
+use atlas::{Atlas, MipStrategy};
+use biome::Biomes;
+use geom::GeomTable;
+use material::MaterialRecord;
+use model::{BlockstateFile, ModelSet, ResolvedModel, Variant, VariantValue};
+use rayon::prelude::*;
+use serde::Deserialize;
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+};
+
+pub const DEFAULT_VERSION: &str = "26.2";
+
+/// Air is material 0, so `id != 0` still means "something is there".
+pub const AIR: u16 = 0;
+
+#[derive(Deserialize, Default)]
+struct McMeta {
+    #[serde(default)]
+    animation: Option<Animation>,
+    #[serde(default)]
+    texture: Option<TextureMeta>,
+}
+
+#[derive(Deserialize, Default)]
+struct Animation {
+    #[serde(default)]
+    frames: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct TextureMeta {
+    mipmap_strategy: Option<String>,
+}
+
+/// The variants of one block, plus which properties its keys are built from.
+struct BlockEntry {
+    /// In the order vanilla writes variant keys, which is alphabetical.
+    key_props: Vec<String>,
+    /// Value domain of each key property, for multipart blocks only. A queried
+    /// value outside its domain collapses to [`model::ANY`], which is the state
+    /// that was enumerated for it.
+    domains: Vec<BTreeSet<String>>,
+    variants: HashMap<String, u16>,
+    fallback: u16,
+}
+
+pub struct Assets {
+    pub version: String,
+    pub atlas: Atlas,
+    pub biomes: Biomes,
+    pub materials: Vec<MaterialRecord>,
+    /// Boxes, faces and rotations, shared by index across every material that
+    /// arrives at the same geometry.
+    pub geom: GeomTable,
+    /// Alpha-weighted mean colour of each material's top face, for the map view
+    /// and for debug shading. Free: it is the last mip of the atlas cell.
+    pub avg_color: Vec<[f32; 3]>,
+    blocks: HashMap<String, BlockEntry>,
+    pub stats: CompileStats,
+}
+
+#[derive(Default, Debug)]
+pub struct CompileStats {
+    pub sprites: usize,
+    pub sprites_solid: usize,
+    pub sprites_cutout: usize,
+    pub sprites_translucent: usize,
+    pub animation_strips: usize,
+    pub blockstates: usize,
+    pub variants: usize,
+    pub materials: usize,
+    pub multipart: usize,
+    pub unresolved_sprites: usize,
+    pub elements: usize,
+    pub faces: usize,
+    pub rotations: usize,
+    /// Materials the shader can take its one-read fast path on.
+    pub full_cubes: usize,
+}
+
+fn parse_key(key: &str) -> Vec<(String, String)> {
+    key.split(',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+impl Assets {
+    /// `cache` holds the unpacked tree. `client_jar` names the Minecraft client to
+    /// unpack it from; without one the usual launcher folders are searched.
+    pub fn load(cache: &Path, version: &str, client_jar: Option<&Path>, frame: u32) -> Result<Self> {
+        let ex = jar::ensure_extracted(cache, version, client_jar)?;
+
+        let tex_dir = ex.dir("assets/minecraft/textures/block");
+        let mut stats = CompileStats::default();
+
+        // --- sprites ---------------------------------------------------------
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&tex_dir)
+            .with_context(|| format!("reading {}", tex_dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("png"))
+            .collect();
+        // Deterministic slot assignment across runs.
+        files.sort();
+
+        let loaded: Vec<(sprite::Sprite, MipStrategy)> = files
+            .par_iter()
+            .filter_map(|p| {
+                let name = p.file_stem()?.to_str()?.to_string();
+                let meta: McMeta = std::fs::read(p.with_extension("png.mcmeta"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default();
+                // `frames` remaps the strip, so animation frame N is not
+                // necessarily row N of the image: `fire_0` starts at row 16.
+                let row = meta
+                    .animation
+                    .as_ref()
+                    .and_then(|a| a.frames.get(frame as usize))
+                    .and_then(|v| {
+                        v.as_u64().or_else(|| v.get("index").and_then(|i| i.as_u64()))
+                    })
+                    .map(|v| v as u32)
+                    .unwrap_or(frame);
+                let strat = match meta
+                    .texture
+                    .as_ref()
+                    .and_then(|t| t.mipmap_strategy.as_deref())
+                {
+                    Some("dark_cutout") | Some("strict_cutout") => MipStrategy::KeepCoverage,
+                    _ => MipStrategy::Mean,
+                };
+                match sprite::load(p, &name, row) {
+                    Ok(s) => Some((s, strat)),
+                    Err(e) => {
+                        eprintln!("  sprite {name}: {e}");
+                        None
+                    }
+                }
+            })
+            .collect();
+
+        stats.sprites = loaded.len();
+        stats.animation_strips = loaded.iter().filter(|(s, _)| s.frames > 1).count();
+        let atlas = Atlas::build(&loaded);
+        let (s, c, t) = atlas.counts();
+        stats.sprites_solid = s;
+        stats.sprites_cutout = c;
+        stats.sprites_translucent = t;
+        drop(loaded);
+
+        // --- biomes ----------------------------------------------------------
+        let biomes = Biomes::load(
+            &ex.dir("data/minecraft/worldgen/biome"),
+            &ex.dir("assets/minecraft/textures/colormap"),
+        )?;
+
+        // --- blockstates -> materials ---------------------------------------
+        let models = ModelSet::load(&ex.dir("assets/minecraft/models/block"))?;
+        let bs_dir = ex.dir("assets/minecraft/blockstates");
+
+        let mut bs_files: Vec<PathBuf> = std::fs::read_dir(&bs_dir)
+            .with_context(|| format!("reading {}", bs_dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        bs_files.sort();
+
+        // Parsing and model resolution are the expensive half and are pure, so
+        // they run in parallel; interning into the shared table is not.
+        type Resolved = (
+            String,
+            Vec<String>,
+            Vec<BTreeSet<String>>,
+            Vec<(String, ResolvedModel, MaterialRecord)>,
+            bool,
+        );
+        let resolved: Vec<Resolved> = bs_files
+            .par_iter()
+            .filter_map(|p| {
+                let block = p.file_stem()?.to_str()?.to_string();
+                let bytes = std::fs::read(p).ok()?;
+                let f: BlockstateFile = match serde_json::from_slice(&bytes) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("  blockstate {block}: {e}");
+                        return None;
+                    }
+                };
+
+                let multipart = f.variants.is_empty() && !f.multipart.is_empty();
+                let (mut key_props, mut domains, mut keys) = if multipart {
+                    model::multipart_states(&f.multipart)
+                } else {
+                    let mut keys: Vec<(String, Vec<Variant>)> = f
+                        .variants
+                        .iter()
+                        .filter_map(|(k, v)| v.first().map(|v| (k.clone(), vec![v.clone()])))
+                        .collect();
+                    keys.sort_by(|a, b| a.0.cmp(&b.0));
+                    let props = keys
+                        .first()
+                        .map(|(k, _)| parse_key(k).into_iter().map(|(k, _)| k).collect())
+                        .unwrap_or_default();
+                    (props, Vec::new(), keys)
+                };
+                if keys.is_empty() {
+                    key_props.clear();
+                    domains.clear();
+                    keys.push((String::new(), Vec::new()));
+                }
+
+                let recs = keys
+                    .iter()
+                    .map(|(k, vs)| {
+                        let mut r = models.resolve_all(vs);
+                        fluid_override(&block, &mut r);
+                        entity_stand_in(&mut r, &atlas);
+                        let mut rec = material::compile(&block, k, &r, &atlas);
+                        // Vanilla picks between a weighted list of rotations per
+                        // position, which is the whole reason a stone floor does
+                        // not read as one tile repeated.
+                        if f.variants.get(k).is_some_and(VariantValue::rotates_at_random) {
+                            rec.rand_turns = material::RAND_TURNS;
+                        }
+                        (k.clone(), r, rec)
+                    })
+                    .collect();
+                Some((block, key_props, domains, recs, multipart))
+            })
+            .collect();
+
+        // Interning is serial so the tables come out in the same order every
+        // run, which is what makes a render reproducible from its provenance.
+        let mut materials: Vec<MaterialRecord> = vec![MaterialRecord::default()];
+        let mut geom = GeomTable::default();
+        let mut dedup: HashMap<MaterialRecord, u16> = HashMap::new();
+        let mut blocks: HashMap<String, BlockEntry> = HashMap::new();
+
+        for (block, key_props, domains, recs, multipart) in resolved {
+            stats.blockstates += 1;
+            if multipart {
+                stats.multipart += 1;
+            }
+            let mut variants = HashMap::new();
+            let mut fallback = AIR;
+            for (k, model, mut rec) in recs {
+                stats.variants += 1;
+                rec.geom = geom.add(&model.elements, &atlas);
+                let id = match dedup.get(&rec) {
+                    Some(id) => *id,
+                    None => {
+                        let id = materials.len() as u16;
+                        if model
+                            .elements
+                            .iter()
+                            .flat_map(|e| e.faces.iter().flatten())
+                            .any(|f| atlas.slot(&f.sprite).is_none())
+                        {
+                            stats.unresolved_sprites += 1;
+                        }
+                        materials.push(rec.clone());
+                        dedup.insert(rec, id);
+                        id
+                    }
+                };
+                if fallback == AIR {
+                    fallback = id;
+                }
+                variants.insert(k, id);
+            }
+            blocks.insert(block, BlockEntry { key_props, domains, variants, fallback });
+        }
+
+        stats.materials = materials.len();
+        stats.full_cubes = materials
+            .iter()
+            .filter(|m| m.flags & material::FLAG_FULL_CUBE != 0)
+            .count();
+        let (e, f, r) = geom.counts();
+        (stats.elements, stats.faces, stats.rotations) = (e, f, r);
+
+        let avg_color = materials.iter().map(|m| mean_color(&atlas, &geom, m)).collect();
+
+        Ok(Self {
+            version: version.to_string(),
+            atlas,
+            biomes,
+            materials,
+            geom,
+            avg_color,
+            blocks,
+            stats,
+        })
+    }
+
+    /// Material id for one block state. Unknown blocks resolve to air.
+    pub fn material_for(&self, name: &str, props: &HashMap<String, String>) -> u16 {
+        let short = model::short_name(name);
+        // Air has a blockstate and a model like any other block, so it would
+        // otherwise resolve to a real material id. Everything downstream treats
+        // a nonzero id as occupancy, and the whole sky would become solid.
+        if matches!(short, "air" | "cave_air" | "void_air") {
+            return AIR;
+        }
+        let Some(e) = self.blocks.get(short) else { return AIR };
+        if e.key_props.is_empty() {
+            return e.variants.get("").copied().unwrap_or(e.fallback);
+        }
+        let key = e
+            .key_props
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let v = props.get(p).map(String::as_str).unwrap_or("");
+                // A multipart value no predicate tests for was enumerated once,
+                // under `ANY`: `north=false` on a fence is one of those.
+                let v = match e.domains.get(i) {
+                    Some(d) if !d.contains(v) && d.contains(model::ANY) => model::ANY,
+                    _ => v,
+                };
+                format!("{p}={v}")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        e.variants.get(&key).copied().unwrap_or(e.fallback)
+    }
+
+    pub fn block_names(&self) -> impl Iterator<Item = &str> {
+        self.blocks.keys().map(String::as_str)
+    }
+
+    /// Per-material "a ray that enters cannot leave", for the bake's shell test.
+    pub fn occluders(&self) -> Vec<bool> {
+        self.materials.iter().map(MaterialRecord::occludes).collect()
+    }
+
+    /// Per-material water flag, for the bake's asymmetric burial rule: water
+    /// buries water (a lake's depths stay droppable) but buries nothing else
+    /// (the floor has to be there when a refracted ray arrives).
+    pub fn water_mask(&self) -> Vec<bool> {
+        self.materials
+            .iter()
+            .map(|m| m.flags & material::FLAG_WATER != 0)
+            .collect()
+    }
+
+    /// Per-material emissive flag, for the bake's light-list scan.
+    pub fn emissive_mask(&self) -> Vec<bool> {
+        self.materials
+            .iter()
+            .map(|m| m.flags & material::FLAG_EMISSIVE != 0)
+            .collect()
+    }
+
+    /// RGB power of one emitting voxel: the sprite's mean colour, the constant
+    /// tint if the material carries one, and the same emission x 3.0 the shader
+    /// applies to a directly-seen hit -- so a glowstone face and the light it
+    /// throws are the same radiance seen two ways. Biome tint deliberately not
+    /// applied: the list is baked once and biomes vary per cell.
+    pub fn emitter_power(&self, id: u16) -> [f32; 3] {
+        let m = &self.materials[id as usize];
+        let c = self.avg_color[id as usize];
+        let t = if m.tint_source == material::TINT_CONST {
+            let k = m.const_tint;
+            [
+                ((k >> 16) & 0xff) as f32 / 255.0,
+                ((k >> 8) & 0xff) as f32 / 255.0,
+                (k & 0xff) as f32 / 255.0,
+            ]
+        } else {
+            [1.0; 3]
+        };
+        let e = m.emission as f32 / 255.0 * 3.0;
+        [c[0] * t[0] * e, c[1] * t[1] * e, c[2] * t[2] * e]
+    }
+
+    /// The whole model table as one buffer: fixed-stride material records, then
+    /// elements, faces and rotations, every reference already an absolute word
+    /// offset. One binding rather than four, and no lookup to follow a record.
+    pub fn material_words(&self) -> Vec<u32> {
+        let elems = (self.materials.len() * material::WORDS) as u32;
+        let faces = elems + self.geom.elements.len() as u32;
+        let rots = faces + self.geom.faces.len() as u32;
+        let mut out = Vec::with_capacity(rots as usize + self.geom.rotations.len());
+        for m in &self.materials {
+            out.extend_from_slice(&m.to_words(elems, faces));
+        }
+        out.extend_from_slice(&self.geom.elements_at(faces, rots));
+        out.extend_from_slice(&self.geom.faces);
+        out.extend_from_slice(&self.geom.rotations);
+        out
+    }
+
+    /// Per-biome tints, four `vec4<f32>` per biome: grass, foliage, dry, water.
+    pub fn biome_tint_rows(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.biomes.tints.len() * 16);
+        for t in &self.biomes.tints {
+            for c in [t.grass, t.foliage, t.dry_foliage, t.water] {
+                out.extend_from_slice(&[c[0], c[1], c[2], 1.0]);
+            }
+        }
+        out
+    }
+
+    pub fn report(&self) {
+        let s = &self.stats;
+        eprintln!(
+            ":: assets {}   {} sprites ({} solid / {} cutout / {} translucent, {} animated)",
+            self.version,
+            s.sprites,
+            s.sprites_solid,
+            s.sprites_cutout,
+            s.sprites_translucent,
+            s.animation_strips
+        );
+        eprintln!(
+            ":: atlas {} page(s) x {} mips = {:.1} MiB   biomes {}",
+            self.atlas.layers,
+            atlas::MIPS,
+            self.atlas.bytes() as f64 / (1024.0 * 1024.0),
+            self.biomes.names.len()
+        );
+        eprintln!(
+            ":: {} blockstates -> {} variants -> {} materials  ({} multipart)",
+            s.blockstates, s.variants, s.materials, s.multipart
+        );
+        eprintln!(
+            ":: geometry {} elements  {} faces  {} rotations  ({} full cubes, {:.2} MiB)",
+            s.elements,
+            s.faces,
+            s.rotations,
+            s.full_cubes,
+            (self.geom.words() * 4) as f64 / (1024.0 * 1024.0),
+        );
+        if s.unresolved_sprites > 0 {
+            eprintln!(
+                ":: {} materials have a face with no sprite (renders magenta)",
+                s.unresolved_sprites
+            );
+        }
+    }
+}
+
+/// sRGB -> linear. The renderer works in linear and tonemaps once at the end.
+fn srgb_to_linear(v: u8) -> f32 {
+    let c = v as f32 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The last mip is one texel per cell -- an alpha-weighted mean of the whole
+/// sprite, which is the average colour, already computed.
+fn mean_color(atlas: &Atlas, geom: &GeomTable, m: &MaterialRecord) -> [f32; 3] {
+    let last = atlas.levels.last().expect("atlas always has mip 0");
+    let w = atlas::PAGE >> (atlas::MIPS - 1);
+    let cell = atlas::CELL >> (atlas::MIPS - 1);
+    // The face a map or a light list wants is the one pointing at the sky; the
+    // south face stands in for the models that draw no top at all.
+    let up = geom.face_slot(m.geom.face_base, 1);
+    let slot = if up != 0 { up } else { geom.face_slot(m.geom.face_base, 3) } as u32;
+    let local = slot % atlas::CELLS_PER_PAGE;
+    let (cx, cy) = ((local % atlas::CELLS_PER_ROW) * cell, (local / atlas::CELLS_PER_ROW) * cell);
+    let layer = (slot / atlas::CELLS_PER_PAGE) as usize;
+    let i = layer * (w * w * 4) as usize + ((cy * w + cx) * 4) as usize;
+    if i + 3 >= last.len() {
+        return [1.0, 0.0, 1.0];
+    }
+    [
+        srgb_to_linear(last[i]),
+        srgb_to_linear(last[i + 1]),
+        srgb_to_linear(last[i + 2]),
+    ]
+}
+
+/// Fluids have no geometry in their models -- `water.json` is a particle texture
+/// and nothing else, because Java renders fluids from code. Left alone they have
+/// no elements at all and every ocean is a hole in the world.
+fn fluid_override(block: &str, r: &mut ResolvedModel) {
+    let still = match block {
+        "water" | "flowing_water" | "bubble_column" => "water_still",
+        "lava" | "flowing_lava" => "lava_still",
+        _ => return,
+    };
+    let water = still == "water_still";
+    // `water_still.png` is fully opaque art; Java blends it. Nothing in the
+    // assets says so, so it is stated here.
+    r.elements = vec![model::full_cube(still, water, water)];
+}
+
+/// Chests, banners, heads, shulker boxes and the copper statues are drawn by
+/// entity renderers out of `textures/entity/`, so their block models carry no
+/// elements and they would be holes in the world. A cube of the particle sprite
+/// is the plausible stand-in.
+///
+/// The atlas lookup is the guard, not a name list: `air` names its particle
+/// `minecraft:missingno` and `barrier` names `item/barrier`, neither of which is
+/// a block sprite. Falling back on the name alone makes air a solid cube and
+/// fills the sky with terrain.
+fn entity_stand_in(r: &mut ResolvedModel, atlas: &Atlas) {
+    if !r.elements.is_empty() {
+        return;
+    }
+    let Some(p) = r.particle.as_deref().filter(|p| atlas.slot(p).is_some()) else { return };
+    r.elements = vec![model::full_cube(p, false, false)];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_model() -> ResolvedModel {
+        ResolvedModel::default()
+    }
+
+    #[test]
+    fn variant_keys_split_into_property_pairs() {
+        assert_eq!(
+            parse_key("facing=east,half=bottom,shape=straight"),
+            vec![
+                ("facing".to_string(), "east".to_string()),
+                ("half".to_string(), "bottom".to_string()),
+                ("shape".to_string(), "straight".to_string())
+            ]
+        );
+        assert!(parse_key("").is_empty());
+        assert_eq!(parse_key("axis=y"), vec![("axis".to_string(), "y".to_string())]);
+    }
+
+    #[test]
+    fn fluids_are_given_the_geometry_their_model_omits() {
+        let face = |m: &ResolvedModel, d: usize| m.elements[0].faces[d].clone().unwrap();
+
+        let mut water = empty_model();
+        fluid_override("water", &mut water);
+        assert!(water.is_full_cube());
+        assert_eq!(face(&water, 1).sprite, "water_still");
+        assert!(face(&water, 1).tinted, "water takes the biome water colour");
+
+        let mut lava = empty_model();
+        fluid_override("lava", &mut lava);
+        assert_eq!(face(&lava, 0).sprite, "lava_still");
+        assert!(!face(&lava, 0).tinted, "lava is not biome-tinted");
+
+        let mut stone = empty_model();
+        stone.elements = vec![model::full_cube("stone", false, false)];
+        fluid_override("stone", &mut stone);
+        assert_eq!(face(&stone, 0).sprite, "stone", "non-fluids are untouched");
+    }
+
+    /// A block whose model draws nothing still has to fill its cell, but only
+    /// when the particle names something the atlas actually holds -- air names
+    /// one that it does not, and a solid sky is the failure that follows.
+    #[test]
+    fn entity_drawn_blocks_stand_in_only_behind_a_real_sprite() {
+        let mut chest = empty_model();
+        chest.particle = Some("oak_planks".into());
+        entity_stand_in(&mut chest, &Atlas::default());
+        assert!(chest.elements.is_empty(), "an empty atlas holds no sprite to stand in");
+    }
+}

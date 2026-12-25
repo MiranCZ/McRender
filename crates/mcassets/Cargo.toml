@@ -1,0 +1,16 @@
+[package]
+name = "mcassets"
+description = "Compiles Minecraft's own textures, models and biomes into GPU tables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+png.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true

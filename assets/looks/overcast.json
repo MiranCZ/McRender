@@ -1,0 +1,25 @@
+{
+  "settings": {
+    "sun_elevation_deg": 40.0,
+    "sun_azimuth_deg": 190.0,
+    "sun_intensity": 1.1,
+    "sun_angular_deg": 12.0,
+    "sun_temperature_k": 6800.0,
+    "turbidity": 8.5,
+    "sky_intensity": 1.3,
+    "fog_density": 0.0022,
+    "fog_height": 70.0,
+    "fog_g": 0.4,
+    "cloud_coverage": 0.85,
+    "cloud_density": 0.12,
+    "cloud_base": 300.0,
+    "cloud_thickness": 320.0,
+    "cloud_scale": 520.0
+  },
+  "post": {
+    "exposure_ev": 1.6,
+    "bloom_intensity": 0.03,
+    "vignette": 0.3,
+    "agx_saturation": 0.9
+  }
+}

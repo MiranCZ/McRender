@@ -1,0 +1,66 @@
+{
+  "settings": {
+    "sun_elevation_deg": 41.0,
+    "sun_azimuth_deg": 360.0,
+    "sun_intensity": 3.0,
+    "sun_angular_deg": 0.53,
+    "sun_temperature_k": 5600.0,
+    "sky_intensity": 1.0,
+    "turbidity": 2.8,
+    "ground_albedo": [
+      0.25,
+      0.24,
+      0.2
+    ],
+    "fov_deg": 70.0,
+    "dof_enabled": false,
+    "dof_aperture": 0.15,
+    "dof_focus": 40.0,
+    "max_dist": 2048.0,
+    "lod_bias": 0.0,
+    "tint_strength": 1.0,
+    "tint_saturation": 1.0,
+    "alpha_cutoff": 0.5,
+    "fog_density": 0.0007,
+    "fog_height": 90.0,
+    "fog_base": 62.0,
+    "fog_g": 0.76,
+    "fog_tint": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "emissive_enabled": true,
+    "emissive_intensity": 1.0,
+    "leaf_transmission": 0.3,
+    "volumetric_enabled": true,
+    "volumetric_samples": 2,
+    "volumetric_intensity": 1.0,
+    "cloud_coverage": 0.45,
+    "cloud_density": 0.06,
+    "cloud_base": 480.0,
+    "cloud_thickness": 180.0,
+    "cloud_scale": 300.0,
+    "cloud_wind": [
+      0.0,
+      0.0
+    ],
+    "wave_amplitude": 0.35,
+    "wave_scale": 12.0,
+    "wave_phase": 0.0,
+    "water_clarity": 8.0,
+    "debug_mode": 0,
+    "gi_bounces": 2,
+    "horizon_enabled": true
+  },
+  "post": {
+    "exposure_ev": 1.5,
+    "bloom_intensity": 0.045,
+    "bloom_radius": 1.0,
+    "vignette": 0.25,
+    "agx_offset": 0.0,
+    "agx_slope": 1.0,
+    "agx_power": 1.0,
+    "agx_saturation": 1.0
+  }
+}

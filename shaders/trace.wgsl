@@ -1,0 +1,2189 @@
+#import mcrender::common::{Knobs, Frame, pcg, rand, r2, PI, henyey_greenstein, luminance}
+#import mcrender::sky::{sky_dome, sun_disc, sun_disc_soft, sample_sun, onb, fog_optical_depth,
+    fog_inscatter, fog_ambient, fog_sample_distance}
+
+struct Volume {
+    // World-space coordinate of voxel (0,0,0), then extents at each level.
+    min: vec3<i32>,
+    _pad0: i32,
+    dims: vec3<u32>,
+    _pad1: u32,
+    brick_dims: vec3<u32>,
+    _pad2: u32,
+    biome_dims: vec2<u32>,
+}
+
+/// Set on a brick entry with nothing in it; the low bits are then how many
+/// bricks away the nearest one with something is. Matches `mcbake::brick::EMPTY`.
+const EMPTY: u32 = 0x80000000u;
+
+@group(0) @binding(0) var<uniform> knobs: Knobs;
+@group(0) @binding(1) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> vol: Volume;
+// Twelve packed words per material; see material.rs for the layout.
+@group(0) @binding(3) var<storage, read> materials: array<u32>;
+// Per brick: word offset into `pool`, or EMPTY and a distance.
+@group(0) @binding(4) var<storage, read> brick_index: array<u32>;
+// 16 words of shell mask, then shell materials as two u16 per word.
+@group(0) @binding(5) var<storage, read> pool: array<u32>;
+@group(0) @binding(6) var atlas: texture_2d_array<f32>;
+// Four layers of per-cell biome colour: grass, foliage, dry foliage, water.
+@group(0) @binding(7) var tint_map: texture_2d_array<f32>;
+@group(0) @binding(8) var samp: sampler;
+/// Radiance sum in rgb, sample count in a. A storage buffer rather than a
+/// read-write storage texture: rgba32float read-write needs an adapter-specific
+/// feature, and a sum over thousands of samples wants the f32 mantissa anyway.
+@group(0) @binding(9) var<storage, read_write> accum: array<vec4<f32>>;
+/// Quarter-resolution cloud slab: in-scattered radiance in rgb, transmittance
+/// through the slab in a.
+@group(0) @binding(10) var cloud_tex: texture_2d<f32>;
+/// The horizon ring: a self-describing heightfield of the world outside the
+/// voxel window. Header, then `height, colour` leaf pairs, then a maximum-height
+/// mip chain. Self-describing rather than paired with a uniform because `Volume`
+/// is hand-padded and a mismatched field there fails silently; a header read out
+/// of the buffer itself cannot disagree with the buffer.
+@group(0) @binding(11) var<storage, read> horizon: array<u32>;
+/// Welford's M2 for each pixel's luminance, the second moment `accum` has no
+/// room for. Maintained every frame in every mode: gating it on the render mode
+/// would leave M2 covering fewer samples than `accum` does, and the meter would
+/// then divide by the larger count and report an image as converged when it is
+/// not. One f32 per pixel is cheap enough not to need the risk.
+@group(0) @binding(12) var<storage, read_write> lum_m2: array<f32>;
+/// The light list: every emissive shell voxel, baked to a world position and an
+/// RGB power. Self-describing like `horizon` -- word 0 is the count, then
+/// stride-8 records -- so a window with no emitters is just a count of zero.
+@group(0) @binding(13) var<storage, read> emitters: array<u32>;
+
+/// The only per-frame state. Kept out of `Knobs` so the reset test stays one
+/// equality comparison against the previous frame's knobs.
+var<immediate> frame: Frame;
+
+// Must match atlas.rs.
+const CELL: f32 = 64.0;
+const CELLS_PER_ROW: f32 = 64.0;
+const CELLS_PER_PAGE: u32 = 4096u;
+const MAX_LOD: f32 = 6.0;
+/// Source art is 16 texels per block; the atlas cell is that at 4x, so the mip
+/// matching the original resolution is level 2.
+const TEXELS_PER_BLOCK: f32 = 16.0;
+const SOURCE_MIP: f32 = 2.0;
+
+/// The model table is one buffer holding four sections. Materials are fixed
+/// stride at the front; elements, faces and rotations follow, because model
+/// complexity is far too uneven for a fixed stride -- half the set is one box
+/// and `chiseled_bookshelf` is twenty-two. Every reference in it is an absolute
+/// word offset, so following one costs a load rather than two.
+const MAT_WORDS: u32 = 6u;
+const ELEM_WORDS: u32 = 5u;
+const FACE_WORDS: u32 = 2u;
+
+/// Word offset 0 is the first material record, so it can stand for "this
+/// element is not turned" without costing a bit.
+const NO_ROT: u32 = 0u;
+/// An element that is not flat in any axis. Three axes, so 3 is free.
+const SOLID: u32 = 3u;
+
+/// Surfaces one ray may pass through inside a single block before it gives up.
+///
+/// A ray only takes another pass when the alpha test rejected the one before,
+/// so this costs nothing on solid art. It has to be more than one because a
+/// model is a list: an iron bar's post is in front of its arm, and a ray through
+/// a clear texel of the post must still find the arm.
+const MAX_MODEL_HITS: u32 = 8u;
+
+const TINT_NONE: u32 = 0u;
+const TINT_GRASS: u32 = 1u;
+const TINT_FOLIAGE: u32 = 2u;
+const TINT_WATER: u32 = 3u;
+const TINT_DRY: u32 = 4u;
+const TINT_CONST: u32 = 5u;
+
+const ALPHA_TRANSLUCENT: u32 = 2u;
+
+const FLAG_WATER: u32 = 1u;
+const FLAG_EMISSIVE: u32 = 2u;
+const FLAG_CUTOUT: u32 = 4u;
+const FLAG_THIN: u32 = 8u;
+const FLAG_FULL_CUBE: u32 = 16u;
+
+/// Alpha at or above which a translucent texel shades as opaque matter. The
+/// frame lines of the glass art are drawn at 1.0 while every genuinely
+/// filtering texel in the vanilla set sits at or below ~0.8, so the two
+/// populations separate cleanly.
+const OPAQUE_ALPHA: f32 = 0.95;
+/// Fresnel reflectance of glass at normal incidence (n ~ 1.5).
+const F0_GLASS: f32 = 0.04;
+/// Translucent surfaces one path may pass through before it is absorbed.
+/// Past this many panes the transmittance product is invisible anyway.
+const MAX_FILTER_EVENTS: u32 = 8u;
+/// Shadow transmittance below which a filtered ray counts as blocked, so a ray
+/// cannot cross a hundred panes doing work for light nobody can see.
+const MIN_SHADOW_T: f32 = 0.02;
+
+/// What kind of segment the path's current trace result ended.
+const SEG_DIFFUSE: u32 = 0u;
+/// A mirror segment: it holds its texture mip rather than blurring it, because
+/// a reflected image is structure and not bounce blur.
+const SEG_SPECULAR: u32 = 1u;
+/// A segment inside the water body: its length is absorbed, its miss is deep
+/// water, and the vertex it reaches shades as an underwater floor.
+const SEG_WATER: u32 = 2u;
+
+/// What chose the direction the ray is travelling in, which is what decides
+/// whether a miss owes the solar disc.
+///
+/// This is a different question from `SEG_*`, which says what kind of surface
+/// the ray last left, and the two come apart at exactly the case that was
+/// wrong: a pane the ray passes straight through changes the surface behind it
+/// without changing the direction it is going. A bounce ray crossing a window
+/// therefore used to collect the disc a second time, on top of the sun the
+/// shadow ray at its diffuse vertex had already carried through that same pane.
+const LOBE_SAMPLED: u32 = 0u;
+/// A deterministic mirror -- a flat pane, or the camera ray itself. Every
+/// sample of the pixel reflects the same way, so the sun in it is a stable
+/// image with no variance to spend, and it gets the real half-degree disc.
+const LOBE_SHARP: u32 = 1u;
+/// A delta lobe whose orientation is not stable across the samples of one
+/// pixel: a wave normal, or any mirror reached after a cosine bounce. Delta in
+/// form, stochastic in fact, and the one place a firefly can be born.
+const LOBE_ROUGH: u32 = 2u;
+
+const FAR: f32 = 1e30;
+
+/// A hit must be strictly ahead of the ray origin by this much.
+///
+/// Shape intersection times are measured from the origin, not from the cell the
+/// DDA is in, so a non-positive entry time means the ray started inside the very
+/// surface it is testing. That is the signature of a shadow ray self-hit, and
+/// rejecting it removes the whole class rather than tuning an offset against it.
+const SURFACE_EPS: f32 = 1e-4;
+
+// ---------------------------------------------------------------------------
+// Material access
+// ---------------------------------------------------------------------------
+
+fn mat_word(id: u32, w: u32) -> u32 {
+    return materials[id * MAT_WORDS + w];
+}
+
+fn mat_flags(id: u32) -> u32 {
+    return mat_word(id, 0u) & 0xffu;
+}
+
+fn mat_alpha_mode(id: u32) -> u32 {
+    return (mat_word(id, 0u) >> 8u) & 3u;
+}
+
+fn mat_tint_source(id: u32) -> u32 {
+    return (mat_word(id, 0u) >> 10u) & 7u;
+}
+
+/// Non-zero where vanilla picks between rotations of the model per position.
+fn mat_rand_turns(id: u32) -> u32 {
+    return (mat_word(id, 0u) >> 13u) & 7u;
+}
+
+fn mat_elem_count(id: u32) -> u32 {
+    return mat_word(id, 0u) >> 16u;
+}
+
+fn mat_elem_base(id: u32) -> u32 {
+    return mat_word(id, 3u);
+}
+
+/// Word offset of the first element's block of six faces. Only the full-cube
+/// path uses it, and using it there is what keeps a plain block of stone at the
+/// same number of loads it cost before models had elements.
+fn mat_face_base(id: u32) -> u32 {
+    return mat_word(id, 4u);
+}
+
+fn mat_const_tint(id: u32) -> vec3<f32> {
+    let c = mat_word(id, 2u);
+    return vec3<f32>(f32((c >> 16u) & 0xffu), f32((c >> 8u) & 0xffu), f32(c & 0xffu)) / 255.0;
+}
+
+fn mat_pbr(id: u32) -> vec4<f32> {
+    let w = mat_word(id, 1u);
+    return vec4<f32>(
+        f32(w & 0xffu),
+        f32((w >> 8u) & 0xffu),
+        f32((w >> 16u) & 0xffu),
+        f32((w >> 24u) & 0xffu),
+    ) / 255.0;
+}
+
+struct Face {
+    /// Atlas slots. Zero means the sprite did not resolve, not that the face is
+    /// absent -- absence is the element's mask, and is decided before this is
+    /// ever read.
+    base: u32,
+    overlay: u32,
+    /// The sprite rect, `[u0, v0, u1, v1]` in 0..1. Runs backwards as often as
+    /// forwards; a rail's `down` is authored `[0, 16, 16, 0]`.
+    rect: vec4<f32>,
+    uv_rot: u32,
+    tinted: bool,
+    overlay_tinted: bool,
+}
+
+fn face_at(off: u32) -> Face {
+    let a = materials[off];
+    let b = materials[off + 1u];
+    var f: Face;
+    f.base = a & 0xffffu;
+    f.overlay = a >> 16u;
+    f.rect = vec4<f32>(
+        f32(b & 0x3fu),
+        f32((b >> 6u) & 0x3fu),
+        f32((b >> 12u) & 0x3fu),
+        f32((b >> 18u) & 0x3fu),
+    ) / 32.0;
+    f.uv_rot = (b >> 24u) & 3u;
+    f.tinted = ((b >> 26u) & 1u) != 0u;
+    f.overlay_tinted = ((b >> 27u) & 1u) != 0u;
+    return f;
+}
+
+struct Elem {
+    lo: vec3<f32>,
+    hi: vec3<f32>,
+    face_base: u32,
+    /// Which directions the model declares. A clear bit is a direction nothing
+    /// is drawn on and a ray passes straight through.
+    mask: u32,
+    /// The axis the element has no thickness in, or [`SOLID`].
+    flat: u32,
+    rot: u32,
+}
+
+/// Coordinates are 1/256 of a model unit biased by -16, so one multiply-add
+/// takes them to the block-local 0..1 the traversal works in.
+fn elem_pos(w: u32, hi: bool) -> f32 {
+    return f32(select(w & 0xffffu, w >> 16u, hi)) * (1.0 / 4096.0) - 1.0;
+}
+
+fn elem_at(off: u32) -> Elem {
+    let w0 = materials[off];
+    let w1 = materials[off + 1u];
+    let w2 = materials[off + 2u];
+    let w4 = materials[off + 4u];
+    var e: Elem;
+    e.lo = vec3<f32>(elem_pos(w0, false), elem_pos(w0, true), elem_pos(w1, false));
+    e.hi = vec3<f32>(elem_pos(w1, true), elem_pos(w2, false), elem_pos(w2, true));
+    e.face_base = materials[off + 3u];
+    e.mask = w4 & 0x3fu;
+    e.flat = (w4 >> 6u) & 3u;
+    e.rot = w4 >> 8u;
+    return e;
+}
+
+/// The world-to-element map of a turned element. Rows as stored, so `m * v`
+/// takes a point in and `v * m` -- the transpose -- carries a normal back out.
+/// That the same matrix does both is a property of the rescale being diagonal.
+fn rot_matrix(off: u32) -> mat3x3<f32> {
+    return mat3x3<f32>(
+        vec3<f32>(
+            bitcast<f32>(materials[off]),
+            bitcast<f32>(materials[off + 3u]),
+            bitcast<f32>(materials[off + 6u]),
+        ),
+        vec3<f32>(
+            bitcast<f32>(materials[off + 1u]),
+            bitcast<f32>(materials[off + 4u]),
+            bitcast<f32>(materials[off + 7u]),
+        ),
+        vec3<f32>(
+            bitcast<f32>(materials[off + 2u]),
+            bitcast<f32>(materials[off + 5u]),
+            bitcast<f32>(materials[off + 8u]),
+        ),
+    );
+}
+
+fn rot_origin(off: u32) -> vec3<f32> {
+    return vec3<f32>(
+        bitcast<f32>(materials[off + 9u]),
+        bitcast<f32>(materials[off + 10u]),
+        bitcast<f32>(materials[off + 11u]),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Texturing
+// ---------------------------------------------------------------------------
+
+/// Sample one atlas cell.
+///
+/// `uv` is clamped half a texel inside the cell *at the mip actually sampled*,
+/// which is what stops a bilinear tap from reaching into a neighbouring sprite.
+/// The uniform power-of-two cell grid keeps the mip chain itself bleed-free, so
+/// this only has to guard the filter taps.
+fn sample_slot(slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    let layer = i32(slot / CELLS_PER_PAGE);
+    let local = slot % CELLS_PER_PAGE;
+    let cell = vec2<f32>(f32(local % 64u), f32(local / 64u));
+
+    let texels = max(1.0, CELL / exp2(ceil(max(lod, 0.0))));
+    let pad = 0.5 / texels;
+    let f = clamp(fract(uv), vec2<f32>(pad), vec2<f32>(1.0 - pad));
+    return textureSampleLevel(atlas, samp, (cell + f) / CELLS_PER_ROW, layer, lod);
+}
+
+fn rotate_uv(uv: vec2<f32>, quarters: u32) -> vec2<f32> {
+    switch quarters {
+        case 1u: { return vec2<f32>(uv.y, 1.0 - uv.x); }
+        case 2u: { return vec2<f32>(1.0 - uv.x, 1.0 - uv.y); }
+        case 3u: { return vec2<f32>(1.0 - uv.y, uv.x); }
+        default: { return uv; }
+    }
+}
+
+/// Where on its own face the hit landed, 0..1, oriented the way `default_uv`
+/// in model.rs runs its corners so that the two compose into vanilla's mapping.
+///
+/// `f` is the fraction across the *box* that was hit, not the cell: the rect a
+/// face samples belongs to the element the face came from, and a lantern's body
+/// occupies a sixth of its cell.
+fn face_st(f: vec3<f32>, dir: u32) -> vec2<f32> {
+    switch dir {
+        case 0u: { return vec2<f32>(f.x, 1.0 - f.z); }
+        case 1u: { return vec2<f32>(f.x, f.z); }
+        case 2u: { return vec2<f32>(1.0 - f.x, 1.0 - f.y); }
+        case 3u: { return vec2<f32>(f.x, 1.0 - f.y); }
+        case 4u: { return vec2<f32>(f.z, 1.0 - f.y); }
+        default: { return vec2<f32>(1.0 - f.z, 1.0 - f.y); }
+    }
+}
+
+/// Texture coordinates for a hit, through the model's own rect for that face.
+///
+/// Deriving them from the hit position alone is only right while a face samples
+/// its whole sprite. Half the set says otherwise -- a door, a button, a sign, a
+/// lantern and a candle each pack several parts into one sheet -- and a box that
+/// samples by position lands on whichever part happens to sit at those texels.
+///
+/// The turn is applied to `st`, before the rect rather than after it: the model
+/// rotates which corner of the face reads which corner of the rect, so rotating
+/// the finished coordinate would spin it about the whole cell and walk out of a
+/// sub-rect entirely.
+fn face_uv(f: Face, st: vec2<f32>, extra_rot: u32) -> vec2<f32> {
+    return mix(f.rect.xy, f.rect.zw, rotate_uv(st, (f.uv_rot + extra_rot) & 3u));
+}
+
+/// Fraction across a box, for a point already in block-local coordinates.
+fn box_frac(p: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
+    return clamp((p - lo) / max(hi - lo, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+/// Direction index from a face normal, matching model.rs.
+fn dir_of(n: vec3<f32>) -> u32 {
+    if (n.y < -0.5) { return 0u; }
+    if (n.y > 0.5) { return 1u; }
+    if (n.z < -0.5) { return 2u; }
+    if (n.z > 0.5) { return 3u; }
+    if (n.x < -0.5) { return 4u; }
+    return 5u;
+}
+
+/// [`DIRS`] index of an axis-aligned face, given the axis and which way its
+/// outward normal points.
+fn axis_dir(axis: u32, positive: bool) -> u32 {
+    switch axis {
+        case 0u: { return select(4u, 5u, positive); }
+        case 1u: { return select(0u, 1u, positive); }
+        default: { return select(2u, 3u, positive); }
+    }
+}
+
+fn dir_normal(dir: u32) -> vec3<f32> {
+    switch dir {
+        case 0u: { return vec3<f32>(0.0, -1.0, 0.0); }
+        case 1u: { return vec3<f32>(0.0, 1.0, 0.0); }
+        case 2u: { return vec3<f32>(0.0, 0.0, -1.0); }
+        case 3u: { return vec3<f32>(0.0, 0.0, 1.0); }
+        case 4u: { return vec3<f32>(-1.0, 0.0, 0.0); }
+        default: { return vec3<f32>(1.0, 0.0, 0.0); }
+    }
+}
+
+/// The quarter turn a randomly-rotated block gives one of its faces.
+///
+/// Vanilla picks a rotation per position for stone, dirt, sand and their like,
+/// which is what stops a floor of them reading as one tile repeated. Every such
+/// list turns about Y only and every one of those blocks wears the same sprite
+/// on all four sides, so the choice is visible on the top and bottom faces and
+/// nowhere else -- and `down`'s `t` runs against `up`'s, so it turns the other
+/// way.
+fn rand_turn(id: u32, cell: vec3<i32>, dir: u32) -> u32 {
+    if (mat_rand_turns(id) == 0u || dir > 1u) { return 0u; }
+    var h = u32(cell.x) * 0x27d4eb2du ^ u32(cell.y) * 0x165667b1u ^ u32(cell.z) * 0x9e3779b1u;
+    h ^= h >> 15u;
+    h *= 0x2c1b3c6du;
+    h ^= h >> 12u;
+    let k = h & 3u;
+    return select((3u * k) & 3u, k, dir == 1u);
+}
+
+fn biome_tint(source: u32, id: u32, world: vec3<f32>) -> vec3<f32> {
+    if (source == TINT_NONE) { return vec3<f32>(1.0); }
+    if (source == TINT_CONST) { return mat_const_tint(id); }
+    var layer = 0;
+    if (source == TINT_FOLIAGE) { layer = 1; }
+    else if (source == TINT_DRY) { layer = 2; }
+    else if (source == TINT_WATER) { layer = 3; }
+
+    let span = vec2<f32>(vol.biome_dims) * 4.0;
+    let uv = (world.xz - vec2<f32>(vol.min.xz)) / span;
+    let c = textureSampleLevel(tint_map, samp, uv, layer, 0.0).rgb;
+    let grey = vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(vec3<f32>(1.0), mix(grey, c, knobs.tint_saturation), knobs.tint_strength);
+}
+
+// ---------------------------------------------------------------------------
+// Shape intersection
+// ---------------------------------------------------------------------------
+
+struct Slab {
+    hit: bool,
+    /// Clamped to zero, for marching from inside the box.
+    t: f32,
+    /// Raw entry time. Negative means the ray started inside, which is how a
+    /// self-intersection is told apart from a real hit.
+    t_enter: f32,
+    t_exit: f32,
+    normal: vec3<f32>,
+}
+
+/// Ray against an axis-aligned box, returning the entry face normal.
+fn slab(ro: vec3<f32>, rinv: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> Slab {
+    let t1 = (lo - ro) * rinv;
+    let t2 = (hi - ro) * rinv;
+    let lo_t = min(t1, t2);
+    let hi_t = max(t1, t2);
+    let tmin = max(max(lo_t.x, lo_t.y), lo_t.z);
+    let tmax = min(min(hi_t.x, hi_t.y), hi_t.z);
+
+    var out: Slab;
+    out.hit = tmax >= max(tmin, 0.0);
+    out.t = max(tmin, 0.0);
+    out.t_enter = tmin;
+    out.t_exit = tmax;
+    // The axis whose entry time is latest is the face actually crossed.
+    var n = vec3<f32>(0.0);
+    if (lo_t.x >= lo_t.y && lo_t.x >= lo_t.z) {
+        n.x = select(1.0, -1.0, rinv.x > 0.0);
+    } else if (lo_t.y >= lo_t.z) {
+        n.y = select(1.0, -1.0, rinv.y > 0.0);
+    } else {
+        n.z = select(1.0, -1.0, rinv.z > 0.0);
+    }
+    out.normal = n;
+    return out;
+}
+
+struct Probe {
+    hit: bool,
+    t: f32,
+    normal: vec3<f32>,
+    uv: vec2<f32>,
+    dir: u32,
+    /// Index into the face table -- what the sprite lookup and the tint flags
+    /// are read from, in place of six per-material words.
+    face: u32,
+}
+
+/// One element of a model against the ray, in block-local coordinates.
+///
+/// Two rules do most of the work here, and between them they are why a cactus
+/// has a waist and a rail is invisible edge-on:
+///
+/// - the face crossed on entry is the only candidate, so a back face is never
+///   drawn, exactly as vanilla's culling has it;
+/// - a direction the model does not declare is not a surface at all, and the
+///   ray carries on through the element to whatever is behind.
+fn elem_hit(e: Elem, ro: vec3<f32>, rd: vec3<f32>, t_min: f32, out_t: ptr<function, f32>,
+            out_dir: ptr<function, u32>, out_st: ptr<function, vec2<f32>>,
+            out_n: ptr<function, vec3<f32>>) -> bool {
+    var o = ro;
+    var d = rd;
+    var m = mat3x3<f32>();
+    let turned = e.rot != NO_ROT;
+    if (turned) {
+        m = rot_matrix(e.rot);
+        let org = rot_origin(e.rot);
+        o = org + m * (ro - org);
+        d = m * rd;
+    }
+
+    var lo = e.lo;
+    var hi = e.hi;
+    var t = 0.0;
+    var axis = 0u;
+    if (e.flat == SOLID) {
+        // A parallel axis constrains nothing, so its bounds must come out
+        // infinite rather than as sign(0)/x.
+        let inv = 1.0 / select(d, vec3<f32>(1e-9), abs(d) < vec3<f32>(1e-12));
+        let t1 = (lo - o) * inv;
+        let t2 = (hi - o) * inv;
+        let lo_t = min(t1, t2);
+        let hi_t = max(t1, t2);
+        t = max(max(lo_t.x, lo_t.y), lo_t.z);
+        let t_exit = min(min(hi_t.x, hi_t.y), hi_t.z);
+        if (t_exit < max(t, 0.0)) { return false; }
+        // The axis whose entry time is latest is the face actually crossed.
+        if (lo_t.x >= lo_t.y && lo_t.x >= lo_t.z) {
+            axis = 0u;
+        } else if (lo_t.y >= lo_t.z) {
+            axis = 1u;
+        } else {
+            axis = 2u;
+        }
+    } else {
+        axis = e.flat;
+        let dd = d[axis];
+        if (abs(dd) < 1e-9) { return false; }
+        t = (lo[axis] - o[axis]) / dd;
+        let p = o + d * t;
+        // The flat axis compares against itself, which the tolerance absorbs.
+        if (any(p < lo - vec3<f32>(1e-4)) || any(p > hi + vec3<f32>(1e-4))) { return false; }
+    }
+
+    if (t <= max(t_min, SURFACE_EPS) || t >= *out_t) { return false; }
+    // Entering means travelling against the face's own outward normal.
+    let dir = axis_dir(axis, d[axis] < 0.0);
+    if ((e.mask & (1u << dir)) == 0u) { return false; }
+
+    let n = dir_normal(dir);
+    *out_t = t;
+    *out_dir = dir;
+    *out_st = face_st(box_frac(o + d * t, lo, hi), dir);
+    // The inverse transpose of the world-to-element map is that map transposed,
+    // which `v * m` is. Branched rather than selected: the untuned matrix is
+    // zero, and normalising a zero vector is a NaN normal on every plain box.
+    if (turned) {
+        *out_n = normalize(n * m);
+    } else {
+        *out_n = n;
+    }
+    return true;
+}
+
+/// Intersect one occupied voxel's model, nearest surface beyond `t_min` first.
+///
+/// This is the traversal-contract change the element list forces: a set
+/// occupancy bit no longer means "the ray stops", it means "test this block".
+/// A miss keeps the DDA marching, and a rejected hit comes straight back here
+/// for the next surface inside the same block.
+fn probe_voxel(
+    id: u32,
+    cell: vec3<i32>,
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t_enter: f32,
+    n_enter: vec3<f32>,
+    t_min: f32,
+) -> Probe {
+    var out: Probe;
+    out.hit = false;
+    out.t = t_enter;
+    out.normal = n_enter;
+    out.dir = dir_of(n_enter);
+    out.uv = vec2<f32>(0.0);
+    out.face = 0u;
+
+    let base = vec3<f32>(cell);
+    let count = mat_elem_count(id);
+    if (count == 0u) {
+        return out;
+    }
+
+    var st = vec2<f32>(0.0);
+    if ((mat_flags(id) & FLAG_FULL_CUBE) != 0u) {
+        // A cube shows a ray exactly one surface, and the march already crossed
+        // it: the cell it entered is the face it entered by.
+        if (t_enter <= max(t_min, SURFACE_EPS)) { return out; }
+        out.hit = true;
+        out.face = mat_face_base(id) + out.dir * FACE_WORDS;
+        st = face_st(clamp(ro + rd * t_enter - base, vec3<f32>(0.0), vec3<f32>(1.0)), out.dir);
+    } else {
+        let o = ro - base;
+        var best = FAR;
+        var dir = 0u;
+        var n = n_enter;
+        var face_base = 0u;
+        for (var i = 0u; i < count; i++) {
+            let e = elem_at(mat_elem_base(id) + i * ELEM_WORDS);
+            if (elem_hit(e, o, rd, t_min, &best, &dir, &st, &n)) {
+                face_base = e.face_base;
+            }
+        }
+        if (best == FAR) { return out; }
+        out.hit = true;
+        out.t = best;
+        out.normal = n;
+        out.dir = dir;
+        out.face = face_base + dir * FACE_WORDS;
+    }
+
+    out.uv = face_uv(face_at(out.face), st, rand_turn(id, cell, out.dir));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Traversal
+// ---------------------------------------------------------------------------
+
+fn brick_offset(b: vec3<i32>) -> u32 {
+    if (any(b < vec3<i32>(0)) || any(vec3<u32>(b) >= vol.brick_dims)) { return EMPTY | 1u; }
+    let u = vec3<u32>(b);
+    return brick_index[(u.z * vol.brick_dims.y + u.y) * vol.brick_dims.x + u.x];
+}
+
+// Must match voxel_bit() in brick.rs: z-major within the brick.
+fn local_bit(l: vec3<u32>) -> u32 {
+    return (l.z * 8u + l.y) * 8u + l.x;
+}
+
+fn shell_set(off: u32, l: vec3<u32>) -> bool {
+    let b = local_bit(l);
+    return (pool[off + (b >> 5u)] & (1u << (b & 31u))) != 0u;
+}
+
+/// Material of a shell voxel: rank it by popcount over the preceding mask bits,
+/// which is what lets the brick store only occupied entries.
+fn shell_material(off: u32, l: vec3<u32>) -> u32 {
+    let b = local_bit(l);
+    let w = b >> 5u;
+    var rank = 0u;
+    for (var i = 0u; i < w; i++) {
+        rank += countOneBits(pool[off + i]);
+    }
+    rank += countOneBits(pool[off + w] & ((1u << (b & 31u)) - 1u));
+
+    let packed = pool[off + 16u + (rank >> 1u)];
+    return select(packed & 0xffffu, packed >> 16u, (rank & 1u) == 1u);
+}
+
+struct Hit {
+    material: u32,
+    normal: vec3<f32>,
+    t: f32,
+    uv: vec2<f32>,
+    dir: u32,
+    /// The face record the surface came from: its sprites and its tint flags.
+    face: u32,
+    steps: u32,
+    /// The march ran out of steps rather than escaping. `material == 0` alone
+    /// cannot tell the two apart, and the difference is one of light: an
+    /// exhausted path ray credited with sky radiance makes dense canopy glow
+    /// from inside, and an exhausted shadow ray credited as clear makes the
+    /// same canopy leak sun.
+    exhausted: bool,
+    /// Shadow mode only: the fraction of light surviving the translucent and
+    /// thin voxels the ray filtered through. vec3(1) in every other mode.
+    tint: vec3<f32>,
+}
+
+/// What a shadow ray lets through: the filtered tint on a clean escape, and
+/// nothing on a hit or an exhausted march.
+fn shadow_vis(sh: Hit) -> vec3<f32> {
+    return select(vec3<f32>(0.0), sh.tint, sh.material == 0u && !sh.exhausted);
+}
+
+/// LOD from the ray footprint. There are no implicit derivatives in a compute
+/// shader, so the cone angle per pixel is supplied as a uniform and the
+/// footprint grows linearly with distance.
+///
+/// `SOURCE_MIP` is the offset that makes a footprint of exactly one source texel
+/// land on the mip that *is* the source art. Below that the sampler magnifies
+/// into the 4x point-upsampled level 0, which keeps near blocks crisp rather
+/// than interpolating 16 px art smooth.
+fn lod_for(t: f32) -> f32 {
+    let footprint = max(t * knobs.pixel_cone * TEXELS_PER_BLOCK, 1e-6);
+    return clamp(log2(footprint) + SOURCE_MIP + knobs.lod_bias, 0.0, MAX_LOD);
+}
+
+/// The face sprite about to be accepted: alpha for the cut-out test, colour
+/// and alpha together for the filters that tint a ray passing through.
+fn face_rgba(face: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    let slot = face_at(face).base;
+    if (slot == 0u) { return vec4<f32>(1.0); }
+    return sample_slot(slot, uv, lod);
+}
+
+/// Two-level DDA: an outer march over 8^3 bricks, descending into a voxel march
+/// only where a brick holds shell voxels.
+///
+/// Both levels keep exact integer cell state and derive crossing times from the
+/// ray origin. An earlier version computed a box exit time, nudged `t` past it
+/// and re-floored the position; when the exit axis had a small direction
+/// component the nudge did not cross the boundary, the cell never changed, and
+/// the ray stalled for its whole step budget. Integer state cannot stall.
+///
+/// The shell mask alone is a sufficient occupancy structure: a DDA enters every
+/// cell along the ray, so a ray arriving from outside always meets a voxel a ray
+/// could reach on the face it crossed -- a shell voxel by definition. That holds
+/// only because the bake calls a voxel buried when its neighbours *stop a ray*
+/// rather than when they merely exist; the analytic shapes and the cut-out test
+/// below both let a ray past a block that is unquestionably there.
+/// `skip_water` makes water voxels pass-through: the refracted ray and any ray
+/// cast from under the surface march to whatever is beyond. The bake's burial
+/// rule keeps the floor in the shell for exactly this caller.
+/// `shadow` puts the march in filter mode: translucent and thin voxels no
+/// longer stop it, they multiply into `Hit.tint` and the march carries on --
+/// which is how a stained-glass window throws a coloured shadow.
+fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: bool, skip_water: bool, shadow: bool) -> Hit {
+    var out: Hit;
+    out.material = 0u;
+    out.normal = vec3<f32>(0.0);
+    out.t = max_t;
+    out.uv = vec2<f32>(0.0);
+    out.dir = 1u;
+    out.face = 0u;
+    out.steps = 0u;
+    out.exhausted = false;
+    out.tint = vec3<f32>(1.0);
+
+    let ro = ro_w - vec3<f32>(vol.min);
+    // An axis the ray is parallel to is never crossed, so its crossing time must
+    // be infinite; deriving it as sign(0)/x = 0 would make it always the nearest.
+    let flat = abs(rd) < vec3<f32>(1e-12);
+    let safe = max(abs(rd), vec3<f32>(1e-12));
+    let inv = sign(rd) / safe;
+    // A true reciprocal for the slab tests. On a parallel axis the huge
+    // magnitude gives +-inf bounds, which is the correct "no constraint" answer.
+    let rinv = 1.0 / select(rd, vec3<f32>(1e-9), flat);
+    let sd = vec3<i32>(sign(rd));
+    let ahead = max(sd, vec3<i32>(0));
+
+    // Clip to the volume before marching. A camera outside the baked bubble --
+    // which is exactly where the contact sheet puts it -- otherwise starts on an
+    // out-of-range brick, and the "cannot re-enter" test at the bottom of the
+    // loop fires on the first step, so every ray returns sky.
+    let enter = slab(ro, rinv, vec3<f32>(0.0), vec3<f32>(vol.dims));
+    if (!enter.hit) { return out; }
+    let t_exit = min(enter.t_exit, max_t);
+
+    let bdims = (vol.dims + 7u) / 8u;
+    var t = enter.t;
+    // Clamped because a ray entering exactly on a face can land one cell out.
+    var bcell = clamp(
+        vec3<i32>(floor((ro + rd * t) / 8.0)),
+        vec3<i32>(0),
+        vec3<i32>(bdims) - vec3<i32>(1),
+    );
+    var b_tmax = select((vec3<f32>((bcell + ahead) * 8) - ro) * inv, vec3<f32>(FAR), flat);
+    let b_delta = select(8.0 / safe, vec3<f32>(FAR), flat);
+    let v_delta = select(1.0 / safe, vec3<f32>(FAR), flat);
+
+    // Starting inside gives no entry face; starting outside, the volume's own.
+    var normal = select(enter.normal, vec3<f32>(0.0), enter.t <= 0.0);
+    var steps = 0u;
+
+    loop {
+        // Past the exit the ray has genuinely left; only a break on the step
+        // budget with the volume still ahead is an exhaustion.
+        if (t > t_exit) { break; }
+        if (steps >= max_steps) {
+            out.exhausted = true;
+            break;
+        }
+
+        let off = brick_offset(bcell);
+        if ((off & EMPTY) == 0u) {
+            let base = bcell * 8;
+            // Entry cell, clamped into the brick so float error at the face
+            // cannot place it outside.
+            var cell = clamp(
+                vec3<i32>(floor(ro + rd * t)),
+                base,
+                base + vec3<i32>(7),
+            );
+            var v_tmax = select((vec3<f32>(cell + ahead) - ro) * inv, vec3<f32>(FAR), flat);
+            var vt = t;
+            var vn = normal;
+
+            // At most 3 * 8 cells cross a brick along any direction.
+            for (var k = 0u; k < 24u; k++) {
+                steps += 1u;
+                let local = vec3<u32>(cell - base);
+                if (shell_set(off, local)) {
+                    let id = shell_material(off, local);
+                    // A model is a list of surfaces, so a rejected one is not
+                    // the end of the block. Only a failed alpha test comes back
+                    // round, and an element shows a ray at most one face, so a
+                    // plain cube never goes round twice however clear its art.
+                    var t_min = 0.0;
+                    let tries = min(MAX_MODEL_HITS, mat_elem_count(id));
+                    for (var hits = 0u; hits < tries; hits++) {
+                        let p = probe_voxel(id, cell, ro, rd, vt, vn, t_min);
+                        if (!p.hit || p.t > max_t) { break; }
+                        // Flags are fetched only for hits, so rays through
+                        // waterless terrain pay nothing for the skip test.
+                        let mf = mat_flags(id);
+                        // A skipped water voxel is not a hit; the axis step
+                        // below carries the ray on to whatever is beyond.
+                        var opaque = !(skip_water && (mf & FLAG_WATER) != 0u);
+                        // A shadow ray filters through translucent art instead
+                        // of stopping at it. Frame-line texels at full alpha
+                        // stay solid matter and block.
+                        if (opaque && shadow && (mf & FLAG_WATER) == 0u
+                            && mat_alpha_mode(id) == ALPHA_TRANSLUCENT) {
+                            let c = face_rgba(p.face, p.uv, lod_for(p.t));
+                            if (c.a < OPAQUE_ALPHA) {
+                                out.tint *= mix(vec3<f32>(1.0), c.rgb, c.a);
+                                opaque = luminance(out.tint) < MIN_SHADOW_T;
+                            }
+                        }
+                        // A cut-out sprite only occupies part of its face; where
+                        // it is transparent the ray must carry on, which is what
+                        // makes a canopy read as leaves rather than as boxes.
+                        if (opaque && cutout && (mf & FLAG_CUTOUT) != 0u) {
+                            let c = face_rgba(p.face, p.uv, lod_for(p.t));
+                            opaque = c.a >= knobs.alpha_cutoff;
+                            // An opaque-enough leaf texel filters a shadow ray
+                            // instead of ending it: canopy interiors stay lit
+                            // and forest-floor shadow reads green, not black.
+                            // ~0.1 transmittance per leaf, so the floor ends
+                            // the march after two.
+                            if (opaque && shadow && (mf & FLAG_THIN) != 0u
+                                && knobs.leaf_transmission > 0.0) {
+                                let leaf = c.rgb
+                                    * biome_tint(mat_tint_source(id), id, ro_w + rd * p.t);
+                                out.tint *= knobs.leaf_transmission * leaf;
+                                opaque = luminance(out.tint) < MIN_SHADOW_T;
+                            }
+                        }
+                        if (opaque) {
+                            out.material = id;
+                            out.normal = p.normal;
+                            out.t = p.t;
+                            out.uv = p.uv;
+                            out.dir = p.dir;
+                            out.face = p.face;
+                            out.steps = steps;
+                            return out;
+                        }
+                        t_min = p.t;
+                    }
+                }
+                if (v_tmax.x < v_tmax.y && v_tmax.x < v_tmax.z) {
+                    vt = v_tmax.x;
+                    v_tmax.x += v_delta.x;
+                    cell.x += sd.x;
+                    vn = vec3<f32>(-f32(sd.x), 0.0, 0.0);
+                } else if (v_tmax.y < v_tmax.z) {
+                    vt = v_tmax.y;
+                    v_tmax.y += v_delta.y;
+                    cell.y += sd.y;
+                    vn = vec3<f32>(0.0, -f32(sd.y), 0.0);
+                } else {
+                    vt = v_tmax.z;
+                    v_tmax.z += v_delta.z;
+                    cell.z += sd.z;
+                    vn = vec3<f32>(0.0, 0.0, -f32(sd.z));
+                }
+                if (any(cell < base) || any(cell > base + vec3<i32>(7))) { break; }
+            }
+        }
+
+        // Every brick nearer than the stored distance is empty, so cross them in
+        // one jump: up to the last of them here, and out of it by the ordinary
+        // step below. Each axis advances by as many faces as it would have
+        // crossed on the way, which leaves the DDA in exactly the state walking
+        // there would have.
+        if ((off & EMPTY) != 0u && (off & ~EMPTY) > 1u) {
+            let reach = f32((off & ~EMPTY) - 1u);
+            let leave = b_tmax + b_delta * reach;
+            let t_out = min(leave.x, min(leave.y, leave.z));
+            let n = clamp(ceil((t_out - b_tmax) / b_delta), vec3<f32>(0.0), vec3<f32>(reach));
+            bcell += sd * vec3<i32>(n);
+            b_tmax += b_delta * n;
+        }
+
+        // Advance one brick. This always changes bcell, so the loop must progress.
+        steps += 1u;
+        if (b_tmax.x < b_tmax.y && b_tmax.x < b_tmax.z) {
+            t = b_tmax.x;
+            b_tmax.x += b_delta.x;
+            bcell.x += sd.x;
+            normal = vec3<f32>(-f32(sd.x), 0.0, 0.0);
+        } else if (b_tmax.y < b_tmax.z) {
+            t = b_tmax.y;
+            b_tmax.y += b_delta.y;
+            bcell.y += sd.y;
+            normal = vec3<f32>(0.0, -f32(sd.y), 0.0);
+        } else {
+            t = b_tmax.z;
+            b_tmax.z += b_delta.z;
+            bcell.z += sd.z;
+            normal = vec3<f32>(0.0, 0.0, -f32(sd.z));
+        }
+        out.steps = steps;
+
+        // Once the brick march leaves the volume it cannot re-enter.
+        if (any(bcell < vec3<i32>(0)) || any(vec3<u32>(max(bcell, vec3<i32>(0))) >= bdims)) {
+            break;
+        }
+    }
+    return out;
+}
+
+/// Albedo of a hit: the face sprite, its tinted overlay, and the biome colour.
+fn shade_albedo(h: Hit, world: vec3<f32>, lod: f32) -> vec3<f32> {
+    let f = face_at(h.face);
+    let tint = biome_tint(mat_tint_source(h.material), h.material, world);
+
+    var rgb = sample_slot(f.base, h.uv, lod).rgb;
+    if (f.tinted) {
+        rgb *= tint;
+    }
+
+    // A second face on the same surface, e.g. the green fringe over a grass
+    // block's dirt side. Blended, not replaced: the base is what shows where it
+    // is clear.
+    if (f.overlay != 0u) {
+        let o = sample_slot(f.overlay, h.uv, lod);
+        var orgb = o.rgb;
+        if (f.overlay_tinted) {
+            orgb *= tint;
+        }
+        rgb = mix(rgb, orgb, o.a);
+    }
+    return rgb;
+}
+
+/// Sky along `rd`, with the cloud slab composited over it.
+///
+/// Clouds are only correct for rays that escape to the sky. The slab sits far
+/// above every block in the world, so a ray that stops on terrain never reaches
+/// it -- except from a camera flown above the deck, which this deliberately does
+/// not handle.
+fn sky_with_clouds(rd: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(cloud_tex, samp, uv, 0.0);
+    let behind = sky_dome(knobs, rd) + sun_disc(knobs, rd);
+    return c.rgb + behind * c.a;
+}
+
+/// Two fixed sky taps blended by the normal: sky irradiance with no occlusion.
+/// This is the `gi_bounces == 0` preview ambient, and what the water
+/// placeholder's diffuse half still uses until the water milestone. The path
+/// tracer replaces it with the real integral -- sky rays that terrain can block.
+fn analytic_ambient(n: vec3<f32>) -> vec3<f32> {
+    let up = sky_dome(knobs, vec3<f32>(0.0, 1.0, 0.0));
+    let side = sky_dome(knobs, vec3<f32>(0.0, 0.08, 1.0));
+    return mix(side * 0.30, up * 0.55, n.y * 0.5 + 0.5);
+}
+
+/// The cheap water shade: a Fresnel-weighted sky-dome tap over the diffuse
+/// term. This is the `gi_bounces == 0` preview and the fallback for water met
+/// after the bounce budget is spent; the path tracer's water traces real rays
+/// instead. The sun disc stays out of the un-traced tap -- without per-sample
+/// wave normals it would appear as one hard blob over a whole lake rather than
+/// as a glitter path.
+fn water_mix(diffuse: vec3<f32>, rd: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let f = pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
+    let refl = sky_dome(knobs, reflect(rd, n));
+    return mix(diffuse, refl, clamp(0.06 + 0.94 * f, 0.0, 1.0));
+}
+
+/// Fresnel reflectance of water at normal incidence (n = 1.33).
+const F0_WATER: f32 = 0.02;
+
+fn wave_grad(xz: vec2<f32>, w: vec2<f32>, freq: f32, amp: f32, ph_rate: f32) -> vec2<f32> {
+    let ph = dot(w, xz) * freq + knobs.wave_phase * ph_rate;
+    return w * (amp * freq * cos(ph));
+}
+
+/// Wave normal for a water top face: the analytic gradient of a six-wave
+/// directional sine sum. The geometry stays a flat voxel top; only the shading
+/// normal tilts. `t` is the path distance to the surface, and it fades the
+/// gradient as the pixel footprint outgrows the waves -- the accumulator would
+/// average a sub-pixel wave field flat anyway, and fading it kills the glitter
+/// variance instead of converging through it.
+fn wave_normal(xz: vec2<f32>, t: f32) -> vec3<f32> {
+    let k = 2.0 * PI / knobs.wave_scale;
+    var g = vec2<f32>(0.0);
+    g += wave_grad(xz, normalize(vec2<f32>(1.00, 0.23)), k, 1.0, 1.0);
+    g += wave_grad(xz, normalize(vec2<f32>(-0.41, 1.00)), k * 1.61, 0.55, 1.7);
+    g += wave_grad(xz, normalize(vec2<f32>(0.71, -0.66)), k * 2.70, 0.30, 2.3);
+    g += wave_grad(xz, normalize(vec2<f32>(-0.88, -0.31)), k * 4.40, 0.18, 3.1);
+    g += wave_grad(xz, normalize(vec2<f32>(0.35, 0.93)), k * 7.30, 0.06, 4.3);
+    g += wave_grad(xz, normalize(vec2<f32>(-0.94, 0.20)), k * 11.9, 0.035, 5.9);
+    let fade = 1.0 / (1.0 + 40.0 * t * knobs.pixel_cone / knobs.wave_scale);
+    g *= knobs.wave_amplitude * fade;
+    return normalize(vec3<f32>(-g.x, 1.0, -g.y));
+}
+
+// ---------------------------------------------------------------------------
+// The horizon ring
+// ---------------------------------------------------------------------------
+//
+// Beyond the voxel window the world continues as a heightfield: one surface per
+// cell, no interior. It carries the silhouette, which is the whole job -- terrain
+// that stops mid-air is what makes a render read as a diorama, and at these
+// distances a block is a fraction of a pixel, so nothing a height cannot express
+// was visible anyway.
+
+/// Matches `horizon::NO_DATA`. Far below any terrain, so an unresolved cell fails
+/// every `ray.y <= height` test without needing its own branch.
+const HZ_NO_DATA: f32 = -1.0e30;
+/// Word index of the first leaf pair; matches `horizon::HEADER_WORDS`.
+const HZ_HEADER: u32 = 32u;
+/// Word index of the hole rectangle; matches `8 + horizon::MAX_LEVELS`.
+const HZ_HOLE: u32 = 24u;
+/// A ray skimming a canopy for kilometres is the case that costs, and it is
+/// exactly the framing this feature exists for. Running out falls back to sky,
+/// which the fog then closes -- degradation, not a hole in the image.
+const HZ_MAX_STEPS: u32 = 512u;
+/// How far a ring surface looks for its own shadow. Ridges shadowing each other
+/// is most of what reads as relief at a low sun; beyond a kilometre the occluder
+/// would be behind the haze anyway.
+const HZ_SHADOW_DIST: f32 = 1024.0;
+/// Fog distance for a ray that hits nothing at all. There is no far plane out
+/// there -- the ray crosses open atmosphere -- and `fog_optical_depth` both
+/// clamps its exponents and caps the result, so this saturates rather than
+/// overflowing. It is what dissolves the flat band under the horizon.
+const HZ_OPEN_SKY: f32 = 1.0e6;
+
+struct HzHit {
+    hit: bool,
+    t: f32,
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    water: bool,
+    /// 0 in the ring's interior, 1 at its outer edge: how far to mix the shade
+    /// into haze so the ring ends in a dissolve rather than in a second cut.
+    fade: f32,
+    steps: u32,
+}
+
+fn hz_present() -> bool {
+    return horizon[2] != 0u;
+}
+
+fn hz_height(cx: i32, cz: i32) -> f32 {
+    let n = i32(horizon[2]);
+    if (cx < 0 || cz < 0 || cx >= n || cz >= n) {
+        return HZ_NO_DATA;
+    }
+    return bitcast<f32>(horizon[HZ_HEADER + u32(cz * n + cx) * 2u]);
+}
+
+/// Height at a neighbour, falling back to `fallback` where there is no data --
+/// differencing against NO_DATA would produce a 1e30 gradient.
+fn hz_height_or(cx: i32, cz: i32, fallback: f32) -> f32 {
+    let v = hz_height(cx, cz);
+    return select(fallback, v, v > -1.0e29);
+}
+
+/// Tallest surface anywhere under this cell at `level`. Level 0 is the leaf
+/// itself; the chain above it is what lets a near-horizon ray skip kilometres of
+/// empty air in single steps instead of testing every cell it crosses.
+fn hz_level_max(level: u32, cx: i32, cz: i32) -> f32 {
+    if (level == 0u) {
+        return hz_height(cx, cz);
+    }
+    let n = i32(horizon[2] >> level);
+    if (cx < 0 || cz < 0 || cx >= n || cz >= n) {
+        return HZ_NO_DATA;
+    }
+    return bitcast<f32>(horizon[horizon[8u + level] + u32(cz * n + cx)]);
+}
+
+fn march_horizon(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HzHit {
+    var out: HzHit;
+    out.hit = false;
+    out.t = t_max;
+    out.albedo = vec3<f32>(0.0);
+    out.normal = vec3<f32>(0.0, 1.0, 0.0);
+    out.water = false;
+    out.fade = 0.0;
+    out.steps = 0u;
+
+    if (!hz_present()) {
+        return out;
+    }
+
+    let n = horizon[2];
+    let origin = vec2<f32>(f32(bitcast<i32>(horizon[0])), f32(bitcast<i32>(horizon[1])));
+    let cell = f32(horizon[3]);
+    let levels = horizon[4];
+    let max_y = bitcast<f32>(horizon[5]);
+    let fade_from = bitcast<f32>(horizon[6]);
+    let half_span = bitcast<f32>(horizon[7]);
+    let span = f32(n) * cell;
+
+    // Clip the interval to the ring's footprint before marching, so the loop
+    // never has to ask whether it is still inside.
+    var t0 = t_min;
+    var t1 = t_max;
+    if (abs(rd.x) < 1e-9) {
+        if (ro.x < origin.x || ro.x > origin.x + span) { return out; }
+    } else {
+        let a = (origin.x - ro.x) / rd.x;
+        let b = (origin.x + span - ro.x) / rd.x;
+        t0 = max(t0, min(a, b));
+        t1 = min(t1, max(a, b));
+    }
+    if (abs(rd.z) < 1e-9) {
+        if (ro.z < origin.y || ro.z > origin.y + span) { return out; }
+    } else {
+        let a = (origin.y - ro.z) / rd.z;
+        let b = (origin.y + span - ro.z) / rd.z;
+        t0 = max(t0, min(a, b));
+        t1 = min(t1, max(a, b));
+    }
+    if (t0 >= t1) {
+        return out;
+    }
+
+    // Climbing and already over the tallest thing in the field.
+    if (rd.y >= 0.0 && ro.y + rd.y * t0 > max_y) {
+        return out;
+    }
+
+    // A heightfield march is only defined from above the surface, so a ray that
+    // begins underground is refused. This has to be tested where the ray really
+    // starts, not after the window skip below: at the window's edge a ray
+    // threading a gap is legitimately below the terrain it is about to hit from
+    // the side, and testing there would reject exactly the rays the ring exists
+    // to answer.
+    let p0 = ro + rd * t0;
+    let g0 = (p0.xz - origin) / cell;
+    if (p0.y <= hz_height(i32(floor(g0.x)), i32(floor(g0.y)))) {
+        return out;
+    }
+
+    // Skip the voxel window outright. Those cells were blanked, so marching them
+    // finds nothing -- but at the default framing that is two thousand blocks of
+    // stepping, and the budget is needed for the terrain past it. Only a ray that
+    // *starts* inside is jumped: one crossing the window from outside would have
+    // to resume on the far side, which is a second interval this does not model.
+    let hlo = vec2<f32>(bitcast<f32>(horizon[HZ_HOLE]), bitcast<f32>(horizon[HZ_HOLE + 1u]));
+    let hhi = vec2<f32>(bitcast<f32>(horizon[HZ_HOLE + 2u]), bitcast<f32>(horizon[HZ_HOLE + 3u]));
+    if (hhi.x > hlo.x && all(ro.xz >= hlo) && all(ro.xz <= hhi)) {
+        var th = t1;
+        if (abs(rd.x) > 1e-9) {
+            th = min(th, max((hlo.x - ro.x) / rd.x, (hhi.x - ro.x) / rd.x));
+        }
+        if (abs(rd.z) > 1e-9) {
+            th = min(th, max((hlo.y - ro.z) / rd.z, (hhi.y - ro.z) / rd.z));
+        }
+        t0 = max(t0, th);
+        if (t0 >= t1) {
+            return out;
+        }
+    }
+
+    var t = t0;
+    var level = levels - 1u;
+    var steps = 0u;
+
+    loop {
+        if (steps >= HZ_MAX_STEPS || t >= t1) {
+            break;
+        }
+        steps += 1u;
+
+        let size = cell * f32(1u << level);
+        let p = ro + rd * t;
+        let g = (p.xz - origin) / size;
+        let cx = i32(floor(g.x));
+        let cz = i32(floor(g.y));
+
+        // Where this cell ends. Tracked per axis so a side hit knows which face
+        // it came through.
+        var dt = t1 - t;
+        var axis = 0u;
+        if (abs(rd.x) > 1e-9) {
+            let bx = origin.x + (f32(cx) + select(0.0, 1.0, rd.x > 0.0)) * size;
+            let d = (bx - p.x) / rd.x;
+            if (d < dt) { dt = d; axis = 0u; }
+        }
+        if (abs(rd.z) > 1e-9) {
+            let bz = origin.y + (f32(cz) + select(0.0, 1.0, rd.z > 0.0)) * size;
+            let d = (bz - p.z) / rd.z;
+            if (d < dt) { dt = d; axis = 1u; }
+        }
+        // Nudged strictly past the face. Landing exactly on it puts `floor` back
+        // in the cell just left whenever the ray runs negative on that axis, and
+        // the march then stalls on the boundary until it runs out of steps.
+        // 0.01 blocks clears f32's resolution at ring distances and is far
+        // inside the finest cell.
+        let t_exit = t + dt + 0.01;
+
+        let h = hz_level_max(level, cx, cz);
+        let y_enter = p.y;
+        let y_exit = ro.y + rd.y * t_exit;
+
+        // The test is against the ray's *lowest* point in the cell, not its
+        // entry height: a descending ray can enter above a ridge and leave below
+        // it, and testing the entry alone would sail straight through.
+        if (min(y_enter, y_exit) > h) {
+            t = t_exit;
+            level = min(level + 1u, levels - 1u);
+            continue;
+        }
+        if (level > 0u) {
+            level -= 1u;
+            continue;
+        }
+
+        out.hit = true;
+        out.steps = steps;
+        if (y_enter <= h) {
+            // Came in through the side of the column: a cliff face.
+            out.t = t;
+            let bx0 = origin.x + f32(cx) * cell;
+            let bz0 = origin.y + f32(cz) * cell;
+            let ex = abs(p.x - (bx0 + select(cell, 0.0, rd.x > 0.0)));
+            let ez = abs(p.z - (bz0 + select(cell, 0.0, rd.z > 0.0)));
+            if (ex < ez) {
+                out.normal = vec3<f32>(-sign(rd.x), 0.0, 0.0);
+            } else {
+                out.normal = vec3<f32>(0.0, 0.0, -sign(rd.z));
+            }
+        } else {
+            // Descends onto the top face inside this cell.
+            out.t = t + (y_enter - h) / max(-rd.y, 1e-6);
+            let dx = hz_height_or(cx + 1, cz, h) - hz_height_or(cx - 1, cz, h);
+            let dz = hz_height_or(cx, cz + 1, h) - hz_height_or(cx, cz - 1, h);
+            out.normal = normalize(vec3<f32>(-dx, 2.0 * cell, -dz));
+        }
+
+        let c = horizon[HZ_HEADER + u32(cz * i32(n) + cx) * 2u + 1u];
+        let g8 = vec3<f32>(
+            f32(c & 0xffu),
+            f32((c >> 8u) & 0xffu),
+            f32((c >> 16u) & 0xffu),
+        ) / 255.0;
+        // The bake stores the square root; squaring is its exact inverse, which
+        // an sRGB round trip through eight bits would not be.
+        out.albedo = g8 * g8;
+        out.water = (c & 0x01000000u) != 0u;
+
+        let hp = ro + rd * out.t;
+        let centre = origin + vec2<f32>(span * 0.5);
+        let edge = max(abs(hp.x - centre.x), abs(hp.z - centre.y));
+        out.fade = clamp((edge - fade_from) / max(half_span - fade_from, 1e-3), 0.0, 1.0);
+        break;
+    }
+
+    if (!out.hit) {
+        out.steps = steps;
+    }
+    return out;
+}
+
+/// Direct sun plus the analytic sky, and the ring's own shadow.
+///
+/// This is the `gi_bounces == 0` shade rather than a path-traced one: the ring
+/// carries silhouette and mass, and a bounce integral over terrain that is
+/// kilometres away and already behind haze would cost far more than it shows.
+/// The shadow ray is the exception, because at a low sun one ridge darkening the
+/// next is most of what reads as relief.
+fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>) -> vec3<f32> {
+    let p = ro + rd * h.t;
+    var lit = 1.0;
+    if (dot(h.normal, ldir) > 0.0) {
+        let sh = march_horizon(p + h.normal * 0.5, ldir, 0.0, HZ_SHADOW_DIST);
+        lit = select(1.0, 0.0, sh.hit);
+    }
+    var c = h.albedo * (max(dot(h.normal, ldir), 0.0) * lit * knobs.sun_intensity * knobs.sun_color
+        + analytic_ambient(h.normal));
+    if (h.water) {
+        // Grazing water is nearly all reflection, so a distant sea has to mix in
+        // the sky the way the voxel water does or it reads as flat blue paint
+        // right where the two meet.
+        c = water_mix(c, rd, vec3<f32>(0.0, 1.0, 0.0));
+    }
+    return mix(c, fog_inscatter(knobs, rd), h.fade);
+}
+
+// ---------------------------------------------------------------------------
+// Block lights
+// ---------------------------------------------------------------------------
+
+const EM_STRIDE: u32 = 8u;
+const EM_CANDIDATES: u32 = 8u;
+const FOG_CANDIDATES: u32 = 8u;
+
+/// Distance-squared floor, in blocks^2. This is the whole no-firefly story for
+/// block lights: it caps every RIS weight at luma/floor and the geometry term
+/// with it, so no denominator anywhere can approach zero.
+const EM_D2_FLOOR: f32 = 0.75;
+
+/// Least visibility a light is credited with when it is weighed. See
+/// `emitter_open`.
+const EM_OPEN_MIN: f32 = 0.05;
+/// Expected contribution, in scene radiance, below which a block light's shadow
+/// ray is only sometimes cast. For scale: a sunlit white surface sits near 3, the
+/// sky between 0.1 and 1, and the grade maps 0.3 to mid grey.
+///
+/// This is the cost gate that matters. Every lane in a warp picks a different
+/// light, so these rays are incoherent where the sun's are parallel: over a
+/// landscape with 40k cave-lava emitters they were nearly half the frame, spent
+/// confirming that a cave cannot be seen from a treetop.
+const EM_ROULETTE: f32 = 0.02;
+
+fn emitter_count() -> u32 {
+    return emitters[0];
+}
+
+fn emitter_pos(i: u32) -> vec3<f32> {
+    let b = 1u + i * EM_STRIDE;
+    return vec3<f32>(
+        bitcast<f32>(emitters[b]),
+        bitcast<f32>(emitters[b + 1u]),
+        bitcast<f32>(emitters[b + 2u]),
+    );
+}
+
+/// Precomputed on the CPU and floored there, so no weight below divides by zero.
+fn emitter_luma(i: u32) -> f32 {
+    return bitcast<f32>(emitters[1u + i * EM_STRIDE + 3u]);
+}
+
+fn emitter_power(i: u32) -> vec3<f32> {
+    let b = 1u + i * EM_STRIDE + 4u;
+    return vec3<f32>(
+        bitcast<f32>(emitters[b]),
+        bitcast<f32>(emitters[b + 1u]),
+        bitcast<f32>(emitters[b + 2u]),
+    );
+}
+
+/// The odds that a light is visible from `sqrt(d2)` blocks away, from the rays
+/// the bake sent out of it. Floored, so a light the bake thought sealed is still
+/// drawn now and then and the estimate stays unbiased.
+fn emitter_open(i: u32, d2: f32) -> f32 {
+    let k = i32(floor(0.5 * log2(max(d2, 1.0)))) - 2;
+    if (k < 0) { return 1.0; }
+    let word = emitters[1u + i * EM_STRIDE + 7u];
+    let share = f32((word >> (4u * u32(min(k, 7)))) & 15u) / 15.0;
+    return max(share, EM_OPEN_MIN);
+}
+
+/// Russian roulette on a block light's shadow ray: the odds of casting it, given
+/// the brightness it is expected to add to the pixel. The caller divides by it,
+/// so skipping costs noise and never energy. `expected` carries the visibility
+/// odds, so wherever rays are being skipped the most a surviving one can add is
+/// EM_ROULETTE / EM_OPEN_MIN; where none are, it is 1 / EM_OPEN_MIN times what
+/// was expected. Both are constants, which is what the no-firefly contract asks.
+fn emitter_odds(expected: f32) -> f32 {
+    return clamp(expected / EM_ROULETTE, 1e-6, 1.0);
+}
+
+/// How much of a block light reaches `p`, starting a hair along the ray so the
+/// surface `p` sits on cannot block it.
+///
+/// Stops short of the emitting voxel: the glowstone is not an occluder of its
+/// own light. 0.6 clears a cube face met square-on; a paper-thin occluder
+/// pressed right against the emitter can leak, which is the stated price.
+///
+/// Marching from the light instead looks like the same answer sooner, since most
+/// emitters are walled in by cave. It is not the same answer: at a grazing angle
+/// a lava lake's surface shadows itself from one end and not from the other, and
+/// it lit cavern walls 0.8% of full scale too bright. Nor was it much sooner --
+/// the cost is the cold fetch, not the distance.
+fn emitter_vis(light: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    let to = light - p;
+    let dist = length(to);
+    let ldir = to / max(dist, 1e-4);
+    return shadow_vis(trace(p + ldir * 1e-3, ldir, max(dist - 0.6, 0.0), 512u, true, false, true));
+}
+
+/// One-sample RIS over the light list at a diffuse vertex.
+///
+/// Candidates are drawn uniformly; the target weight w = luma * cos / (d2 +
+/// floor) is the unshadowed contribution with the colour collapsed to a scalar.
+/// The estimator f(y)/w(y) * (N/M) * sum(w) then cancels everything geometric:
+/// f/w is albedo * V * (P/luma) / pi, every factor bounded, and (N/M) * sum(w)
+/// is bounded by N * luma_max / floor -- a constant of the scene, not of any
+/// sample. Nothing divides by a small pdf, which is what keeps block lights
+/// inside the same no-firefly contract the sun sampling has.
+///
+/// The voxel stands in as an isotropic emitter of unit projected area at its
+/// centre: power is "emitted radiance x one face", so the shaded term is
+/// albedo * cos * P / (pi * (d2 + floor)) in the same folded-pi currency the
+/// sun uses, and a glowstone face seen directly and the light it throws are
+/// the same radiance seen two ways.
+fn sample_emitters(
+    p: vec3<f32>,
+    n: vec3<f32>,
+    alb: vec3<f32>,
+    org_bias: vec3<f32>,
+    scale: f32,
+    seed: ptr<function, u32>,
+) -> vec3<f32> {
+    let count = emitter_count();
+    if (count == 0u) {
+        return vec3<f32>(0.0);
+    }
+
+    var cum = array<f32, EM_CANDIDATES>();
+    var idx = array<u32, EM_CANDIDATES>();
+    var w_sum = 0.0;
+    for (var i = 0u; i < EM_CANDIDATES; i++) {
+        let j = min(u32(rand(seed) * f32(count)), count - 1u);
+        let d = emitter_pos(j) - p;
+        let d2 = dot(d, d) + EM_D2_FLOOR;
+        let cosr = max(dot(n, d * inverseSqrt(d2)), 0.0);
+        w_sum += emitter_luma(j) * cosr / d2 * emitter_open(j, d2);
+        cum[i] = w_sum;
+        idx[i] = j;
+    }
+    // Every candidate behind the surface: nothing worth a shadow ray.
+    if (w_sum <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let u = rand(seed) * w_sum;
+    var pick = idx[EM_CANDIDATES - 1u];
+    for (var i = 0u; i < EM_CANDIDATES; i++) {
+        if (u <= cum[i]) {
+            pick = idx[i];
+            break;
+        }
+    }
+
+    let to = emitter_pos(pick) - p;
+    let dist = length(to);
+    let ldir = to / max(dist, 1e-4);
+    if (dot(n, ldir) <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ratio = emitter_power(pick) / emitter_luma(pick);
+    // The weight carried the odds of being visible, so this is the brightness to
+    // expect of the pick; dividing those odds back out is what it adds if it is.
+    let expected = alb * ratio
+        * (w_sum * f32(count) / (f32(EM_CANDIDATES) * PI))
+        * knobs.emissive_intensity;
+    let odds = emitter_odds(luminance(expected) * scale);
+    if (rand(seed) >= odds) {
+        return vec3<f32>(0.0);
+    }
+    return expected * emitter_vis(emitter_pos(pick), org_bias)
+        / (odds * emitter_open(pick, dist * dist + EM_D2_FLOOR));
+}
+
+// ---------------------------------------------------------------------------
+// Volumetric lighting
+// ---------------------------------------------------------------------------
+
+/// How far a volumetric sample looks for its own occluder. Deliberately the same
+/// 512 blocks the surface shadow rays use: a beam still lit past the distance at
+/// which the ground under it goes dark is the one artifact that would read as a
+/// bug rather than as an approximation.
+const VOL_SHADOW_DIST: f32 = 512.0;
+
+/// How far a sky-visibility ray looks for its own occluder. Shorter than the
+/// sun's 512 on purpose: the cosine weighting sends most of these steeply
+/// upward, where a cap this far already clears every local ridge, and the cost
+/// curve is flat past it -- 512 buys 2 ms a frame at 1080p to darken haze under
+/// a mountain two hundred blocks off. Erring long means erring bright, which is
+/// the direction the analytic term already errs in.
+const VOL_SKY_DIST: f32 = 192.0;
+
+/// One-sample RIS over the light list at a point in the medium.
+///
+/// The surface estimator with the cosine taken out and the phase function put in
+/// its place: a point in a medium has no normal, and what decides how much of a
+/// light's radiance turns toward the camera is the same Henyey-Greenstein lobe
+/// the sun shafts use. `dot(rd, ldir)` is exactly its cosine -- the photon
+/// arrives along -ldir and leaves along -rd -- so the forward peak is what puts
+/// a halo around a torch and a warm bloom in the air over lava.
+///
+/// The phase belongs in the weight and not only in the estimator, w = luma *
+/// phase / (d2 + floor), because it swings by a factor of 500 across the sphere
+/// at g = 0.8: leaving it out lets the sampler pick a light for being close and
+/// then multiply it by whichever phase it happens to sit at. With it in, f/w is
+/// V * P / luma -- no phase left in the ratio at all -- and the estimator
+/// converges as 1/sqrt(N) instead of dragging a tail. The d2 floor still caps
+/// every weight: the no-firefly contract is the same contract.
+fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32>) -> vec3<f32> {
+    let count = emitter_count();
+    if (count == 0u) {
+        return vec3<f32>(0.0);
+    }
+
+    var cum = array<f32, FOG_CANDIDATES>();
+    var idx = array<u32, FOG_CANDIDATES>();
+    var w_sum = 0.0;
+    for (var i = 0u; i < FOG_CANDIDATES; i++) {
+        let j = min(u32(rand(seed) * f32(count)), count - 1u);
+        let d = emitter_pos(j) - p;
+        let d2 = dot(d, d) + EM_D2_FLOOR;
+        let ph = henyey_greenstein(knobs.fog_g, dot(rd, d * inverseSqrt(d2)));
+        w_sum += emitter_luma(j) * ph / d2 * emitter_open(j, d2);
+        cum[i] = w_sum;
+        idx[i] = j;
+    }
+    // Luma is floored on the CPU, so nothing but a degenerate list lands here.
+    if (w_sum <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+
+    let u = rand(seed) * w_sum;
+    var pick = idx[FOG_CANDIDATES - 1u];
+    for (var i = 0u; i < FOG_CANDIDATES; i++) {
+        if (u <= cum[i]) {
+            pick = idx[i];
+            break;
+        }
+    }
+
+    let ratio = emitter_power(pick) / emitter_luma(pick);
+    let expected = ratio
+        * (w_sum * f32(count) / f32(FOG_CANDIDATES))
+        * knobs.emissive_intensity;
+    // `scale` carries the rest of what the caller will multiply in, so this is
+    // the brightness to expect on screen. The ray is the expensive part, and
+    // where the answer is likely too dim to see it is only sometimes cast.
+    let odds = emitter_odds(luminance(expected) * scale);
+    if (rand(seed) >= odds) {
+        return vec3<f32>(0.0);
+    }
+    let to = emitter_pos(pick) - p;
+    return expected * emitter_vis(emitter_pos(pick), p)
+        / (odds * emitter_open(pick, dot(to, to) + EM_D2_FLOOR));
+}
+
+/// Everything that lights the fog along the camera ray, each half shadowed by
+/// the terrain that stands between the haze and its source.
+///
+/// The integral is
+///
+///     L = integral of e^-tau(t) * sigma(t) * (sky(t) + sun(t) + blocks(t)) dt
+///
+/// Sampling t from the transmittance-weighted density -- which
+/// `fog_sample_distance` can do exactly, because the optical depth is closed
+/// form -- collapses the whole estimator to (1 - e^-tau_max) times the average
+/// of the lighting at the sampled points. Nothing divides by a pdf and no term
+/// is unbounded.
+///
+/// The sun half is E_sun * phase * V, with E_sun = pi * intensity * color, the
+/// folded-pi irradiance `sun_radiance` already assumes, and V the sun's
+/// visibility from the point.
+///
+/// The sky half is the dome radiance the haze sits under times the fraction of
+/// sky the point can actually see. That factorisation is deliberate. The honest
+/// integral weights the dome by the phase function, but at g = 0.8 nearly all
+/// the phase mass sits in a narrow forward cone, so a phase-sampled estimator
+/// would black out the haze standing in front of any mountain -- the opposite
+/// of what aerial perspective does. Real aerosol phase functions carry a broad
+/// diffuse component and multiple scattering fills the rest; splitting "how
+/// bright is the sky here" from "how much of it reaches this point" keeps open
+/// terrain at exactly the analytic value and is the same shape as the term the
+/// sun half already has. Ground bounce is not modelled: a point that can only
+/// see rock sees no skylight at all, which is single scattering being honest.
+///
+/// The block-light half is `fog_emitters`, and underground it is the only term
+/// with anything in it: a cave has no sky and no sun, and lava lighting the air
+/// above it is the whole look.
+///
+/// Every ray here is averaged by the accumulation buffer, the same mechanism
+/// that turns one sun sample into a penumbra and one lens sample into a circle
+/// of confusion. Only the sun gets `volumetric_samples` of them: a shaft edge is
+/// the one hard edge in the medium, and it is a penumbra, so it converges the
+/// way a penumbra does. The sky and the block lights get one ray per pixel per
+/// frame however many samples are asked for, because both are smooth fields --
+/// spending the sun's budget on them measured 10% more frame time for 5% less
+/// noise at four samples, which is the wrong side of that trade.
+fn volumetric_inscatter(ro: vec3<f32>, rd: vec3<f32>, t_max: f32, tau: f32, seed: ptr<function, u32>) -> vec3<f32> {
+    let n = knobs.volumetric_samples;
+    // A sample landing exactly on the surface the ray ended at would start its
+    // shadow ray inside that surface; a centimetre short keeps it in open air.
+    let span = max(t_max - 0.01, 0.0);
+    // The disc centre, not the sampled direction: half a degree cannot move a
+    // phase function, and using the sample would only add variance.
+    let phase = henyey_greenstein(knobs.fog_g, dot(rd, knobs.sun_dir));
+    // A sun below the horizon has no beam to scatter, which is the one place
+    // shafts differ from the analytic lobe by more than shadowing.
+    let sun_up = knobs.sun_dir.y > 0.0;
+    let lights_on = knobs.emissive_intensity > 0.0 && emitter_count() > 0u;
+
+    // One block-light sample per pixel per frame whatever the sample count, at
+    // its own draw from the same distribution. Its ray is the expensive one in
+    // here -- an emitter sits in the terrain, so the ray runs *along* geometry
+    // where a sun or sky ray leaves it, and underground it measured eight times
+    // what the other two cost together. Spending it once is the bargain the sun
+    // disc and the lens already take: one sample per frame, and the
+    // accumulation buffer does the rest. It is drawn outside the loop rather
+    // than on one of its iterations because a lane-varying choice inside the
+    // loop makes every warp pay for every iteration anyway -- measured, and it
+    // saved a twentieth of what moving it out did.
+    let fac = 1.0 - exp(-tau);
+    var glow = vec3<f32>(0.0);
+    if (lights_on) {
+        let pg = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, rand(seed));
+        glow = fog_emitters(pg, rd, fac * luminance(knobs.fog_tint), seed);
+    }
+
+    // Cosine-weighted about straight up, which is how a horizontal receiver
+    // weighs the dome and what keeps an open field at one.
+    let ps = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, rand(seed));
+    let s = vec2<f32>(rand(seed), rand(seed));
+    let r = sqrt(s.x);
+    let phi = 2.0 * PI * s.y;
+    let up = vec3<f32>(r * cos(phi), sqrt(max(1.0 - s.x, 0.0)), r * sin(phi));
+    // Filter mode, so light through a stained window carries its colour.
+    let open = shadow_vis(trace(ps, up, VOL_SKY_DIST, 512u, true, false, true));
+
+    var lit = vec3<f32>(0.0);
+    if (sun_up) {
+        for (var i = 0u; i < n; i++) {
+            // Stratified over the cdf: sample i owns [i/n, (i+1)/n), so two
+            // samples cannot land on top of each other the way two uniform draws
+            // can.
+            let u = (f32(i) + rand(seed)) / f32(n);
+            let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, u);
+            let ldir = sample_sun(knobs, vec2<f32>(rand(seed), rand(seed)));
+            lit += shadow_vis(trace(p, ldir, VOL_SHADOW_DIST, 512u, true, false, true));
+        }
+        lit /= f32(n);
+    }
+
+    let e_sun = PI * knobs.sun_intensity * knobs.sun_color;
+    return (knobs.fog_tint * e_sun * (phase * knobs.volumetric_intensity) * lit
+        + fog_ambient(knobs, rd) * open
+        + knobs.fog_tint * glow) * fac;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(out_tex);
+    if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+
+    let pixel = gid.y * dims.x + gid.x;
+
+    // Cranley-Patterson rotation: one low-discrepancy sequence shared by every
+    // pixel, offset by a per-pixel constant. Every pixel therefore walks a
+    // well-spread set of subpixel positions, and neighbours walk different ones,
+    // so the image neither clumps nor shows the sequence as a fixed pattern.
+    let rot = vec2<f32>(
+        f32(pcg(pixel * 2654435761u)) * 2.3283064e-10,
+        f32(pcg(pixel * 2246822519u + 1u)) * 2.3283064e-10,
+    );
+    let jitter = fract(r2(frame.index) + rot);
+    // The sun sample is white noise rather than the same sequence: reusing it
+    // would lock the shadow ray's direction to the subpixel offset, and a
+    // penumbra would inherit the subpixel pattern as banding.
+    var seed = pcg(pixel * 747796405u ^ pcg(frame.index * 2891336453u + 7u));
+    let sun_u = vec2<f32>(rand(&seed), rand(&seed));
+
+    let uv = (vec2<f32>(gid.xy) + jitter) / vec2<f32>(dims);
+    let aspect = f32(dims.x) / f32(dims.y);
+    let ndc = vec2<f32>((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0) * knobs.tan_half_fov;
+
+    var ro = knobs.cam_pos;
+    var rd = normalize(knobs.cam_fwd + knobs.cam_right * ndc.x + knobs.cam_up * ndc.y);
+    if (knobs.dof_aperture > 0.0) {
+        // Thin lens: offset the origin across the aperture disc and re-aim at
+        // this ray's point on the focal *plane* -- the divide by dot(rd, fwd)
+        // is what makes it a plane rather than a sphere, so a wall square to
+        // the camera sharpens all at once. One lens sample per frame, averaged
+        // by the accumulator into the circle of confusion: the same mechanism
+        // that turns one sun sample into a penumbra. The guard keeps the
+        // divide sane for grazing rays at absurd fovs.
+        let fp = ro + rd * (knobs.dof_focus / max(dot(rd, knobs.cam_fwd), 0.05));
+        let r = knobs.dof_aperture * sqrt(rand(&seed));
+        let phi = 2.0 * PI * rand(&seed);
+        ro += knobs.cam_right * (r * cos(phi)) + knobs.cam_up * (r * sin(phi));
+        rd = normalize(fp - ro);
+    }
+
+    var h = trace(ro, rd, knobs.max_dist, 2048u, true, false, false);
+    let lod = lod_for(h.t);
+
+    var color = vec3<f32>(0.0);
+    var shadow_term = 1.0;
+    var albedo = vec3<f32>(0.0);
+
+    // The ring answers only what the voxels could not: a primary ray that left
+    // the window without hitting anything. An exhausted ray is excluded -- it
+    // ran out of steps inside dense geometry, so the world did not end there and
+    // crediting it with distant terrain would put a mountain inside a canopy.
+    var hz: HzHit;
+    hz.hit = false;
+    hz.steps = 0u;
+    var hz_shade = vec3<f32>(0.0);
+    if (h.material == 0u && !h.exhausted && knobs.horizon_enabled != 0u && knobs.debug_mode != 8u) {
+        hz = march_horizon(ro, rd, 0.0, HZ_OPEN_SKY);
+        h.steps += hz.steps;
+        if (hz.hit) {
+            let hzl = sample_sun(knobs, sun_u);
+            hz_shade = shade_horizon(hz, ro, rd, hzl);
+            albedo = hz.albedo;
+            shadow_term = select(0.0, 1.0, dot(hz.normal, hzl) > 0.0);
+        }
+    }
+
+    if (knobs.gi_bounces == 0u && knobs.debug_mode != 8u) {
+        // Direct light plus the unoccluded analytic ambient: the fast preview,
+        // and the A/B reference for what the path below adds.
+        if (h.material == 0u) {
+            color = select(sky_with_clouds(rd, uv), hz_shade, hz.hit);
+        } else {
+            let hit_p = ro + rd * h.t;
+            albedo = shade_albedo(h, hit_p, lod);
+            let flags = mat_flags(h.material);
+
+            let ldir = sample_sun(knobs, sun_u);
+            let thin = (flags & FLAG_THIN) != 0u && knobs.leaf_transmission > 0.0;
+            let ndl = dot(h.normal, ldir);
+            // The transmission lobe starts its ray on the sun's side of the
+            // leaf; everything else keeps the front bias it always had.
+            let side = select(1.0, -1.0, thin && ndl < 0.0);
+            let sh = trace(hit_p + h.normal * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, false, true);
+            let lit = shadow_vis(sh);
+            shadow_term = luminance(lit);
+
+            let sun_cos = max(ndl, 0.0)
+                + select(0.0, knobs.leaf_transmission * max(-ndl, 0.0), thin);
+            let direct = albedo * sun_cos * lit * knobs.sun_intensity * knobs.sun_color;
+            color = direct + albedo * analytic_ambient(h.normal);
+
+            if ((flags & FLAG_WATER) != 0u) {
+                var nw = h.normal;
+                if (h.dir == 1u) { nw = wave_normal(hit_p.xz, h.t); }
+                color = water_mix(color, rd, nw);
+            } else if (mat_alpha_mode(h.material) == ALPHA_TRANSLUCENT) {
+                // The fast preview cannot afford a second trace to see through
+                // glass; the water gloss at least reads as a pane, not a wall.
+                color = water_mix(color, rd, h.normal);
+            }
+            if ((flags & FLAG_EMISSIVE) != 0u) {
+                color += albedo * mat_pbr(h.material).w * 3.0;
+            }
+        }
+    } else {
+        // The path tracer. One vertex per bounce; at each vertex the sun is
+        // sampled directly (one direction from its disc -- averaged over the
+        // accumulation this converges to the fraction of the disc the occluder
+        // covers, which is what a penumbra physically is), and the path then
+        // continues in a cosine-weighted direction. A ray that escapes ends on
+        // the sky dome, which is what replaces the analytic ambient: the same
+        // sky, but only where terrain actually lets it through.
+        //
+        // Energy bookkeeping: the implicit brdf is albedo/pi with the pi folded
+        // into `sun_intensity`, uniformly at every depth. Cosine sampling's pdf
+        // cos/pi cancels the brdf and the cosine exactly, so the throughput
+        // update is the albedo alone. Nothing here divides by a small pdf,
+        // every term is bounded, and that is why the image converges without a
+        // firefly clamp.
+        var radiance = vec3<f32>(0.0);
+        var thru = vec3<f32>(1.0);
+        var org = ro;
+        var dir = rd;
+        var path_t = 0.0;
+        var cur = h;
+        let nb = min(knobs.gi_bounces, 4u);
+        // What kind of segment the current trace result ended. Water is a
+        // specular interface: at its vertex the path either mirrors off the
+        // surface or refracts into the body, picked with probability equal to
+        // its weight so the throughput never changes at the split.
+        var seg = SEG_DIFFUSE;
+        // The camera ray was aimed, not sampled, so it is a sharp lobe: seen
+        // through a window, the sun is still the sun.
+        var lobe = LOBE_SHARP;
+        var water_top = 0.0;
+        var water_c = vec3<f32>(1.0);
+        var l_body = vec3<f32>(0.0);
+        // Translucent pass-throughs this path has made. Bounded separately from
+        // `depth`: a window must not spend a bounce, but eight panes deep the
+        // transmittance product is invisible and the path ends as absorption.
+        var filters = 0u;
+        // Whether the previous vertex sampled the light list. Its cosine bounce
+        // then already carries the emitters' light, so an emissive surface that
+        // bounce lands on must not add its own glow a second time. Delta
+        // segments -- mirrors, water, glass filters -- clear it: nothing
+        // sampled lights for them.
+        var nee_prev = false;
+
+        var depth = 0u;
+        loop {
+            // Debug mode 8: only light that has bounced at least once.
+            let gate = f32(depth > 0u || knobs.debug_mode != 8u);
+
+            if (cur.material == 0u) {
+                if (seg == SEG_WATER) {
+                    // Deep water: the t -> infinity limit of the absorption
+                    // integral. Exhaustion lands here too, deliberately --
+                    // the body colour, not black, not sky.
+                    radiance += gate * thru * l_body;
+                } else if (!cur.exhausted) {
+                    // Running out of steps is absorption, not sky.
+                    if (depth == 0u) {
+                        // The ring stands in for the sky only on the camera ray;
+                        // bounce and mirror segments below still escape to the
+                        // dome, so distant terrain neither lights the scene nor
+                        // appears in water.
+                        radiance += gate * select(sky_with_clouds(dir, uv), hz_shade, hz.hit);
+                    } else if (lobe == LOBE_SHARP) {
+                        // A mirror is the one place the disc must come from the
+                        // ray itself: a delta lobe gives sun sampling nothing
+                        // to hit, so nothing was counted yet. This is the
+                        // glitter path, and a flat pane resolves it exactly.
+                        radiance += gate * thru * (sky_dome(knobs, dir) + sun_disc(knobs, dir));
+                    } else if (lobe == LOBE_ROUGH) {
+                        // The same term off a lobe that moves between the
+                        // samples of one pixel. Widened so the estimator can
+                        // find it; the irradiance is identical.
+                        radiance += gate * thru
+                            * (sky_dome(knobs, dir) + sun_disc_soft(knobs, dir));
+                    } else {
+                        // The dome excludes the disc: the sun was already added
+                        // by the sampling at each vertex, and the disc here
+                        // would count it twice. Clouds are a screen-space slab
+                        // a bounce ray cannot sample, so GI under an overcast
+                        // deck runs a little bright.
+                        radiance += gate * thru * sky_dome(knobs, dir);
+                    }
+                }
+                break;
+            }
+
+            let p = org + dir * cur.t;
+            path_t += cur.t;
+
+            if (seg == SEG_WATER) {
+                // Beer-Lambert over the segment behind, plus the body's own
+                // in-scatter: T * (what the floor returns) + (1-T) * body.
+                let tr = pow(water_c, vec3<f32>(cur.t / knobs.water_clarity));
+                radiance += gate * thru * (vec3<f32>(1.0) - tr) * l_body;
+                thru *= tr;
+            }
+
+            // Indirect light is low-frequency, so bounce fetches go one mip
+            // coarser per depth -- but a mirror image or a refracted floor is
+            // structure, not bounce blur, so those segments hold the mip.
+            let mip_bias = max(f32(depth) - select(0.0, 1.0, seg != SEG_DIFFUSE), 0.0);
+            let alb = shade_albedo(cur, p, min(lod_for(path_t) + mip_bias, MAX_LOD));
+            let flags = mat_flags(cur.material);
+            // Cross quads arrive with the normal already flipped toward the
+            // ray, which is exactly what a double-sided quad needs here.
+            let n = cur.normal;
+
+            // An eighth of the finest model feature: detaches the secondary ray
+            // from its own surface without detaching it from anything real.
+            let org_bias = p + n * (1.0 / 128.0);
+            if (depth == 0u) { albedo = alb; }
+
+            var su = sun_u;
+            if (depth > 0u) {
+                su = vec2<f32>(rand(&seed), rand(&seed));
+            }
+            let ldir = sample_sun(knobs, su);
+
+            // Whether this vertex sits below a water surface. A skip_water ray
+            // cannot hit water, so `underwater` and the water branch below are
+            // mutually exclusive; the segment tag is consumed here.
+            let underwater = seg == SEG_WATER;
+            seg = SEG_DIFFUSE;
+
+            if ((flags & FLAG_WATER) != 0u) {
+                var nw = n;
+                if (cur.dir == 1u) { nw = wave_normal(p.xz, path_t); }
+
+                if (depth >= nb) {
+                    // Out of bounce budget -- water met deep in a path, or
+                    // nb == 0 under debug 8. The cheap shade, its Fresnel fed
+                    // the wave normal.
+                    var lit = vec3<f32>(0.0);
+                    let ndl = dot(n, ldir);
+                    if (ndl > 0.0) {
+                        let sh = trace(org_bias + ldir * 1e-3, ldir, 512.0, 512u, true, false, true);
+                        lit = shadow_vis(sh);
+                    }
+                    if (depth == 0u) { shadow_term = luminance(lit); }
+                    let direct = alb * max(ndl, 0.0) * lit * knobs.sun_intensity * knobs.sun_color;
+                    radiance += gate * thru * water_mix(direct + alb * analytic_ambient(n), dir, nw);
+                    break;
+                }
+
+                let f = F0_WATER + (1.0 - F0_WATER) * pow(1.0 - max(dot(-dir, nw), 0.0), 5.0);
+                if (rand(&seed) < f) {
+                    // Reflect, chosen with probability f and weighted 1/f:
+                    // the throughput is exactly unchanged.
+                    var rdir = reflect(dir, nw);
+                    if (cur.dir == 1u) {
+                        // A wave normal can send a grazing reflection under the
+                        // flat surface; fold it back up and keep it off the
+                        // coplanar neighbouring tops.
+                        rdir.y = max(abs(rdir.y), 0.02);
+                        rdir = normalize(rdir);
+                    }
+                    if (depth == 0u) { shadow_term = 1.0; }
+                    seg = SEG_SPECULAR;
+                    // A wave normal is a different mirror on every sample of
+                    // the pixel, so its disc is the widened one whatever the
+                    // path did before it.
+                    lobe = LOBE_ROUGH;
+                    nee_prev = false;
+                    dir = rdir;
+                    org = org_bias + dir * 1e-3;
+                    // max_dist, not 512: a mirror truncated short turns
+                    // reflected mountains into sky across a large lake.
+                    cur = trace(org, dir, knobs.max_dist, 512u, true, false, false);
+                    depth += 1u;
+                    continue;
+                }
+
+                // Refract, same one-sample weighting. eta < 1 going in, so
+                // total internal reflection cannot occur; the only degenerate
+                // case is a wave normal on the wrong side of a grazing ray,
+                // and the geometric face always gives a valid direction.
+                var rdir = refract(dir, nw, 1.0 / 1.33);
+                if (dot(dir, nw) >= 0.0 || dot(rdir, n) >= -0.02) {
+                    rdir = refract(dir, n, 1.0 / 1.33);
+                }
+                var lit_s = vec3<f32>(0.0);
+                if (ldir.y > 0.0) {
+                    // One ray serves the body's sun term and the debug capture.
+                    let sh = trace(org_bias + ldir * 1e-3, ldir, 512.0, 512u, true, true, true);
+                    lit_s = shadow_vis(sh);
+                }
+                if (depth == 0u) { shadow_term = luminance(lit_s); }
+                // Clamped away from zero so the transmittance pow is finite;
+                // the biome layer is the same colour the old placeholder used
+                // as albedo, reinterpreted as the medium.
+                water_c = max(biome_tint(TINT_WATER, cur.material, p), vec3<f32>(0.02));
+                water_top = p.y;
+                l_body = water_c * (analytic_ambient(vec3<f32>(0.0, 1.0, 0.0))
+                    + max(ldir.y, 0.0) * lit_s * knobs.sun_intensity * knobs.sun_color);
+                seg = SEG_WATER;
+                // Refraction bends through the same wave normal the reflection
+                // mirrors off, so a ray that crosses the body and leaves it is
+                // aimed no more precisely than one that bounced off the top.
+                lobe = LOBE_ROUGH;
+                nee_prev = false;
+                dir = rdir;
+                org = p - n * (1.0 / 128.0) + dir * 1e-3;
+                cur = trace(org, dir, 512.0, 512u, true, true, false);
+                depth += 1u;
+                continue;
+            }
+
+            if ((flags & FLAG_WATER) == 0u && mat_alpha_mode(cur.material) == ALPHA_TRANSLUCENT) {
+                let c = face_rgba(cur.face, cur.uv, lod_for(path_t));
+                if (c.a < OPAQUE_ALPHA) {
+                    // A translucent emitter -- the nether portal -- is seen at
+                    // the filter event, scaled by how much of the texel is
+                    // actually there.
+                    if ((flags & FLAG_EMISSIVE) != 0u && !nee_prev) {
+                        radiance += gate * thru * c.rgb * (c.a * mat_pbr(cur.material).w * 3.0);
+                    }
+                    filters += 1u;
+                    if (filters > MAX_FILTER_EVENTS) { break; }
+                    let fr = F0_GLASS + (1.0 - F0_GLASS) * pow(1.0 - abs(dot(dir, n)), 5.0);
+                    if (rand(&seed) < fr) {
+                        // Mirror, chosen with probability fr and weighted 1/fr:
+                        // the throughput is exactly unchanged. Glass gets the
+                        // same glitter path water has.
+                        if (depth == 0u) { shadow_term = 1.0; }
+                        dir = reflect(dir, n);
+                        org = org_bias + dir * 1e-3;
+                        // A pane is flat, so it reflects as precisely as
+                        // whatever it was handed: a camera ray keeps its sharp
+                        // sun, a cosine bounce cannot be made sharp by being
+                        // mirrored.
+                        lobe = select(LOBE_ROUGH, LOBE_SHARP, lobe == LOBE_SHARP);
+                        nee_prev = false;
+                    } else {
+                        // Straight through, thin-pane: no refraction bend, just
+                        // the colour. An alpha-0 texel passes untouched; a
+                        // stained one passes its share of the glass colour.
+                        //
+                        // `lobe` and `nee_prev` carry over untouched, because a
+                        // pane the ray passes through is not a lobe at all --
+                        // the direction is the one the vertex behind it already
+                        // sampled the sun and the light list for.
+                        thru *= mix(vec3<f32>(1.0), c.rgb, c.a);
+                        org = p - n * (1.0 / 128.0) + dir * 1e-3;
+                    }
+                    // Both halves hold their mip: a pane blurs neither what it
+                    // reflects nor what is behind it.
+                    seg = SEG_SPECULAR;
+                    cur = trace(org, dir, knobs.max_dist, 512u, true, false, false);
+                    // Deliberately no depth increment: a window does not spend
+                    // a bounce.
+                    continue;
+                }
+                // A frame-line texel at full alpha is solid matter: fall
+                // through and shade it as an ordinary opaque hit.
+            }
+
+            let thin = (flags & FLAG_THIN) != 0u && knobs.leaf_transmission > 0.0;
+            let ndl = dot(n, ldir);
+            var lit = vec3<f32>(0.0);
+            if (ndl > 0.0 || (thin && ndl < 0.0)) {
+                // A vertex facing away needs no shadow ray: its cosine is zero.
+                // A thin leaf is the exception: the sun behind it lights its
+                // front through the transmission lobe, and the ray starts on
+                // whichever side of the leaf faces the sun. One ray serves both
+                // lobes -- reflection owns the front hemisphere, transmission
+                // the back, so exactly one cosine is nonzero and nothing counts
+                // the sun twice.
+                let side = select(-1.0, 1.0, ndl > 0.0);
+                // From under a water surface the ray skips water and pays a
+                // straight-line Beer-Lambert for the column above instead; the
+                // shadow path's own refraction is ignored.
+                let sh = trace(p + n * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, underwater, true);
+                lit = shadow_vis(sh);
+            }
+            var sun_att = vec3<f32>(1.0);
+            if (underwater) {
+                // Clamped at zero: a side-face entry can refract upward, and a
+                // negative depth would amplify rather than absorb.
+                let below = max(water_top - p.y, 0.0);
+                sun_att = pow(water_c, vec3<f32>((below / max(ldir.y, 0.05)) / knobs.water_clarity));
+            }
+            if (depth == 0u) { shadow_term = luminance(lit); }
+            let sun_cos = max(ndl, 0.0)
+                + select(0.0, knobs.leaf_transmission * max(-ndl, 0.0), thin);
+            radiance += gate * thru * alb * sun_cos * lit * sun_att
+                * knobs.sun_intensity * knobs.sun_color;
+            if ((flags & FLAG_EMISSIVE) != 0u && !nee_prev) {
+                radiance += gate * thru * alb * mat_pbr(cur.material).w * 3.0;
+            }
+
+            // Block lights, sampled the way the sun is: one shadow ray per
+            // vertex, at an emitter RIS picks from the list. Skipped underwater
+            // with the rest of the below-surface scope cut.
+            var nee_ran = false;
+            if (!underwater && knobs.emissive_intensity > 0.0 && emitter_count() > 0u) {
+                radiance += gate * thru * sample_emitters(p, n, alb, org_bias, luminance(thru), &seed);
+                nee_ran = true;
+            }
+
+            if (underwater) {
+                // Scope cut: no bounces below the surface. The analytic ambient
+                // stands in for the skylight the terminated path would gather,
+                // absorbed over the same vertical column as the sun term.
+                let sky_att = pow(water_c, vec3<f32>(max(water_top - p.y, 0.0) / knobs.water_clarity));
+                radiance += gate * thru * alb * analytic_ambient(n) * sky_att;
+                break;
+            }
+
+            if (depth >= nb) { break; }
+
+            thru *= alb;
+
+            if (depth >= 2u) {
+                // Russian roulette from the third bounce ray on. The upper
+                // bound is 1.0, not 0.95: survival division must never be able
+                // to push the throughput above one. Water vertices never reach
+                // this point: their continuation weight is exactly one.
+                let q = clamp(max(thru.r, max(thru.g, thru.b)), 0.05, 1.0);
+                if (rand(&seed) >= q) { break; }
+                thru /= q;
+            }
+
+            let u = vec2<f32>(rand(&seed), rand(&seed));
+            let r = sqrt(u.x);
+            let phi = 2.0 * PI * u.y;
+            let m = onb(n);
+            dir = normalize(
+                m[0] * (r * cos(phi)) + m[1] * (r * sin(phi)) + m[2] * sqrt(max(1.0 - u.x, 0.0)),
+            );
+            org = org_bias + dir * 1e-3;
+            // The sun in this direction was already taken by the shadow ray
+            // above, so nothing downstream may add the disc for it again.
+            lobe = LOBE_SAMPLED;
+            nee_prev = nee_ran;
+            cur = trace(org, dir, 512.0, 512u, true, false, false);
+            depth += 1u;
+        }
+        color = radiance;
+    }
+
+    // Aerial perspective over the primary segment only. Bounce segments are
+    // short and stay unfogged; making them participate is the volumetric
+    // milestone, not this one. Mode 8 shows raw indirect radiance, so it stays
+    // unfogged too.
+    //
+    // The distance is not `h.t`: a ray that hit nothing has no far plane, and
+    // stopping the integral at `max_dist` is what left a flat, half-transparent
+    // band under the horizon and a ruler-straight edge where it met the sky.
+    // Integrating into open atmosphere instead saturates a descending ray to
+    // pure haze and leaves a climbing one alone, because its integral converges.
+    // `h.t` itself is left untouched -- the mip and biome debug views read it.
+    var fog_t = h.t;
+    if (h.material == 0u && !h.exhausted) {
+        fog_t = select(HZ_OPEN_SKY, hz.t, hz.hit);
+    }
+    if (knobs.debug_mode != 8u) {
+        let tau = fog_optical_depth(knobs, ro, rd, fog_t);
+        let tr = exp(-tau);
+        color = color * tr;
+        // With the traced estimator off, both halves stay analytic and
+        // unshadowed: exact, free, noiseless, and wrong in exactly one way --
+        // haze that terrain cannot darken. That is the cheap preview path. Below
+        // a thousandth of an optical depth the whole in-scatter is invisible and
+        // the rays would be pure cost, so the analytic form covers that too.
+        if (knobs.volumetric_samples == 0u || tau <= 1e-4) {
+            color += fog_inscatter(knobs, rd) * (1.0 - tr);
+        } else {
+            color += volumetric_inscatter(ro, rd, fog_t, tau, &seed);
+        }
+    }
+
+    switch knobs.debug_mode {
+        case 1u: { color = h.normal * 0.5 + 0.5; }
+        case 2u: { color = albedo; }
+        case 3u: { color = vec3<f32>(f32(h.steps) / 512.0); }
+        // Sun visibility: white = lit, red = occluded, blue = sky.
+        case 4u: {
+            if (h.material == 0u) {
+                color = vec3<f32>(0.2, 0.3, 0.7);
+            } else {
+                color = mix(vec3<f32>(0.8, 0.1, 0.1), vec3<f32>(1.0), shadow_term);
+            }
+        }
+        // Model complexity: grey one box, green two, blue three or four,
+        // yellow anything past that.
+        case 5u: {
+            let n = mat_elem_count(h.material);
+            if (n == 0u) { color = vec3<f32>(0.0); }
+            else if (n == 1u) { color = vec3<f32>(0.5); }
+            else if (n == 2u) { color = vec3<f32>(0.1, 0.8, 0.2); }
+            else if (n <= 4u) { color = vec3<f32>(0.2, 0.4, 1.0); }
+            else { color = vec3<f32>(1.0, 0.9, 0.1); }
+        }
+        case 6u: {
+            color = biome_tint(TINT_GRASS, h.material, ro + rd * h.t);
+        }
+        // Mip level, dark to bright over the whole chain.
+        case 7u: { color = vec3<f32>(lod / MAX_LOD); }
+        default: {}
+    }
+
+    // Exposure and tonemapping live in post.wgsl, so what lands here is scene
+    // radiance: re-grading a converged image costs a post pass, not 400 samples.
+    var sum = vec4<f32>(color, 1.0);
+    var prev = vec4<f32>(0.0);
+    if (frame.reset == 0u) {
+        prev = accum[pixel];
+        sum += prev;
+    }
+    accum[pixel] = sum;
+
+    // Welford's M2 for this pixel's luminance, which is what the convergence
+    // meter turns into a standard error. Welford wants a running mean as well,
+    // but both means it needs are already in `accum` -- luminance is linear, so
+    // the mean of the luminances is the luminance of the mean -- and that is
+    // what keeps the whole meter down to one f32 per pixel.
+    var m2 = 0.0;
+    if (frame.reset == 0u) {
+        let x = luminance(color);
+        let mean_old = luminance(prev.rgb) / prev.a;
+        let mean_new = luminance(sum.rgb) / sum.a;
+        m2 = lum_m2[pixel] + (x - mean_old) * (x - mean_new);
+    }
+    lum_m2[pixel] = m2;
+
+    textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(sum.rgb / max(sum.a, 1.0), 1.0));
+}

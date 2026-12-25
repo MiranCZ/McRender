@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # Tests that need Minecraft's files or a generated world skip themselves,
+      # so this needs no copy of the game.
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked

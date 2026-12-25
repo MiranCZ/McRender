@@ -1,0 +1,17 @@
+[package]
+name = "mcbake"
+description = "Bakes Minecraft chunks into a sparse voxel volume and a distant heightfield"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+mcanvil.workspace = true
+mcassets.workspace = true
+rayon.workspace = true
+serde.workspace = true
+zstd.workspace = true

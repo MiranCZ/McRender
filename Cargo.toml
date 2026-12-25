@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+# Pumpkin sets this floor.
+rust-version = "1.97"
+# Pumpkin's crates are unpublished, so this cannot go to crates.io either.
+publish = false
+
+[workspace.dependencies]
+mcanvil = { path = "crates/mcanvil" }
+mcassets = { path = "crates/mcassets" }
+mcbake = { path = "crates/mcbake" }
+mcpumpkin = { path = "crates/mcpumpkin" }
+
+# Worldgen for `scenic`, used as a library: chunks go straight into the bake and
+# never touch the disk. Pinned to a revision because the crates are unpublished
+# and their internals move; bump deliberately and re-run the `mcpumpkin` tests.
+pumpkin-world = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
+pumpkin-data = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
+pumpkin-util = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
+pumpkin-config = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "386020efc4045bd4c29754aa917cbb869a3c4f14" }
+
+# Pinned to 29: egui-wgpu 0.35 declares wgpu ^29.0, and the knobs UI outranks
+# wgpu 30's procedural-AABB hardware-RT path.
+# naga-ir exposes ShaderSource::Naga and re-exports `wgpu::naga`, so the module
+# naga_oil composes is the very same type wgpu consumes -- no WGSL round-trip.
+wgpu = { version = "=29.0.4", features = ["naga-ir"] }
+winit = "0.30.13"
+egui = "0.35"
+egui-wgpu = "0.35.0"
+egui-winit = "0.35"
+# 0.22 targets naga ^29; 0.23 moved to naga ^30 and will not resolve against wgpu 29.
+naga_oil = "0.22.0"
+# 0.12 removed all trait impls on foreign types, so ShaderType for glam::Vec3 would
+# be an orphan-rule violation here. 0.11.2 keeps the glam feature and targets glam 0.30.
+encase = { version = "0.11.2", features = ["glam"] }
+
+mca = "2.1.2"
+fastnbt = "2.6.2"
+
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+# level.dat is gzipped NBT. The region container's own four codecs are `mca`'s
+# problem, so this is the only compression mcanvil knows about directly. Already
+# in the tree via `zip`, so it adds no new crate.
+flate2 = "1"
+glam = { version = "0.30", features = ["bytemuck"] }
+notify = "8"
+png = "0.18"
+pollster = "0.4"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zip = "2"
+zstd = "0.13"
+
+[profile.dev]
+opt-level = 1
+
+# The bake and PNG decode are unusably slow in an unoptimised dependency tree.
+[profile.dev.package."*"]
+opt-level = 3
