@@ -3,7 +3,7 @@
 //! Everything here is read-only against the user's copy: a folder is registered
 //! where it lies rather than duplicated, because a large save takes minutes to
 //! copy and the bake only ever reads. A zip is the one shape that has to land
-//! somewhere, and it lands laid out exactly as `pregen.sh` would leave it, so
+//! somewhere, and it lands laid out exactly as `mcrender pregen` would leave it, so
 //! nothing downstream can tell an imported world from a generated one.
 
 use crate::job::Sink;
@@ -201,22 +201,29 @@ pub fn slug(name: &str) -> String {
 /// Scanned rather than typed because the whole point is that a user should not
 /// have to know the path to their own worlds.
 pub fn common_save_dirs() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let mut out = vec![
-        home.join(".minecraft/saves"),
-        home.join(".var/app/com.mojang.Minecraft/.minecraft/saves"),
-    ];
-    // Launchers keep a `.minecraft` per instance, so the saves are one glob
-    // deeper and there is no single path to name.
-    for launcher in [
-        ".local/share/PrismLauncher/instances",
-        ".local/share/multimc/instances",
-    ] {
-        let Ok(entries) = std::fs::read_dir(home.join(launcher)) else { continue };
+    save_dirs(&|k| std::env::var_os(k).map(PathBuf::from))
+}
+
+fn save_dirs(var: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    let (mut out, mut launchers) = (Vec::new(), Vec::new());
+    if let Some(home) = var("HOME") {
+        out.push(home.join(".minecraft/saves"));
+        out.push(home.join(".var/app/com.mojang.Minecraft/.minecraft/saves"));
+        launchers.push(home.join(".local/share/PrismLauncher/instances"));
+        launchers.push(home.join(".local/share/multimc/instances"));
+    }
+    if let Some(data) = var("APPDATA") {
+        out.push(data.join(".minecraft/saves"));
+        launchers.push(data.join("PrismLauncher/instances"));
+    }
+    // Launchers keep a game folder per instance, so the saves are one glob
+    // deeper and there is no single path to name. Prism calls it `minecraft` or
+    // `.minecraft` depending on how old the instance is.
+    for launcher in launchers {
+        let Ok(entries) = std::fs::read_dir(launcher) else { continue };
         let mut instances: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join(".minecraft/saves")))
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .flat_map(|p| [p.join(".minecraft/saves"), p.join("minecraft/saves")])
             .collect();
         instances.sort();
         out.extend(instances);
@@ -349,6 +356,21 @@ mod tests {
         back.remove(Path::new("/saves/Alpha"));
         assert_eq!(back.worlds.len(), 1);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows sets `APPDATA` and not `HOME`.
+    #[test]
+    fn saves_are_found_where_windows_keeps_them() {
+        let dir = tmp("appdata");
+        let official = dir.join(".minecraft/saves");
+        let old = dir.join("PrismLauncher/instances/A/.minecraft/saves");
+        let new = dir.join("PrismLauncher/instances/B/minecraft/saves");
+        for d in [&official, &old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let found = save_dirs(&|k| (k == "APPDATA").then(|| dir.clone()));
+        assert_eq!(found, [official, old, new]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

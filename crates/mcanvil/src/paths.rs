@@ -49,7 +49,7 @@ pub fn region_dir(save: &Path, dim: Dimension) -> Option<PathBuf> {
 /// The save inside a directory, whether that directory *is* the save or merely
 /// contains one.
 ///
-/// `scripts/pregen.sh` runs a server, so its output holds `world/` beside the
+/// `mcrender pregen` runs a server, so its output holds `world/` beside the
 /// server jar it downloaded; a save copied out of `~/.minecraft/saves` is the save
 /// itself. Probing both is what lets one path argument mean either.
 ///
@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(parse_region_name("r.a.b.mca"), None);
     }
 
-    /// One path argument has to mean both a `pregen.sh` server directory and a
+    /// One path argument has to mean both a `pregen` server directory and a
     /// save folder, or importing a world means restructuring it first.
     #[test]
     fn a_save_is_found_whether_or_not_it_sits_under_a_server_dir() {

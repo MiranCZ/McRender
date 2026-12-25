@@ -184,9 +184,7 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
         )?;
         let s = image_score(&rgb, tw as usize, th as usize);
         if let Some(dir) = &args.thumbs {
-            std::fs::create_dir_all(dir)?;
-            let name = dir.join(format!("{i:02}.png"));
-            write_png(&name, tw, th, &rgb)?;
+            capture::write_png(&dir.join(format!("{i:02}.png")), tw, th, &rgb, None)?;
         }
         eprintln!(
             "   #{i:02} heightfield {:5.2}  image {:5.2}  at {:.0},{:.0},{:.0} yaw {:.0} pitch {:.0}",
@@ -241,15 +239,6 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     };
     capture::shoot(&gpu, &mut renderer, &shot, &args.out)?;
     log(t, &format!("done: seed {} centre {},{}", args.seed, center[0], center[1]));
-    Ok(())
-}
-
-fn write_png(path: &std::path::Path, w: u32, h: u32, rgb: &[u8]) -> Result<()> {
-    let file = std::fs::File::create(path)?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(rgb)?;
     Ok(())
 }
 

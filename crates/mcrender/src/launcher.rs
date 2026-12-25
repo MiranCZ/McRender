@@ -13,7 +13,7 @@ use std::{
 
 /// Chunky's shapes, in the order its own help lists them. Square first: it is
 /// the default and the only one whose bounds are exactly its radius.
-const SHAPES: [&str; 9] = [
+pub const SHAPES: [&str; 9] = [
     "square", "circle", "diamond", "ellipse", "hexagon", "pentagon", "rectangle", "star",
     "triangle",
 ];
@@ -327,15 +327,14 @@ impl Launcher {
         egui::Window::new("World")
             .open(&mut open)
             .default_width(380.0)
-            .show(ctx, |ui| {
+            .show(ctx, |ui| crate::app::scroll_to_fit(ui, |ui| {
                 if hovering {
                     ui.colored_label(WARN, "drop to add this world");
                 }
                 if worlds.is_empty() {
                     ui.label("No worlds yet.");
                     ui.small(
-                        "Drop a save folder or a .zip here, or generate one with \
-                         scripts/pregen.sh.",
+                        "Drop a save folder or a .zip here, or generate a new one below.",
                     );
                 }
                 for (i, w) in worlds.iter().enumerate() {
@@ -396,8 +395,8 @@ impl Launcher {
                     // is what the survey above is for, once a world exists.
                     let chunks = (*gen_radius as u64 / 8).pow(2);
                     ui.small(format!(
-                        "~{chunks} chunks. Minutes to hours, and it needs a JDK 25+, \
-                         curl, jq and the network."
+                        "~{chunks} chunks. Minutes to hours, and it needs Java 25 or \
+                         newer and the network."
                     ));
 
                     ui.separator();
@@ -424,7 +423,8 @@ impl Launcher {
                                 .desired_width(240.0),
                         );
                         if ui.button("add").clicked() && !path_box.trim().is_empty() {
-                            dropped = Some(PathBuf::from(path_box.trim()));
+                            // Windows puts quotes around what "Copy as path" copies.
+                            dropped = Some(PathBuf::from(path_box.trim().trim_matches('"')));
                             path_box.clear();
                         }
                     });
@@ -432,7 +432,7 @@ impl Launcher {
                         rescan_common = true;
                     }
                     if *scanned && found.is_empty() {
-                        ui.small("nothing found under ~/.minecraft/saves or any launcher instance");
+                        ui.small("nothing found in .minecraft/saves or any launcher instance");
                     }
                     for p in found.iter() {
                         let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -603,8 +603,7 @@ impl Launcher {
                     }
                 }
 
-                // Chunky's own numbers, which the script's log already carries
-                // and which its `grep` throws away.
+                // Chunky's own numbers, straight out of the server's log.
                 if let Some(run) = pregen {
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -642,7 +641,7 @@ impl Launcher {
                         ui.colored_label(WARN, line);
                     }
                 }
-            });
+            }));
         self.open = open;
         self.cancel = cancel;
         if rescan_common {
@@ -762,7 +761,7 @@ mod tests {
         std::fs::write(p, vec![0u8; bytes]).unwrap();
     }
 
-    /// The list has to hold both shapes a save comes in, because a `pregen.sh`
+    /// The list has to hold both shapes a save comes in, because a `pregen`
     /// output and a folder from `~/.minecraft/saves` are equally valid to bake.
     #[test]
     fn both_server_dirs_and_bare_saves_are_listed() {

@@ -48,6 +48,9 @@ pub struct Shot<'a> {
 
 /// Accumulate `samples` frames, then read the tonemapped image back.
 pub fn shoot(gpu: &Gpu, renderer: &mut Renderer, shot: &Shot<'_>, out: &Path) -> Result<()> {
+    // Before the samples rather than after: a name that cannot be written should
+    // not cost the render.
+    prepare_out(out)?;
     renderer.upload_knobs(gpu, shot.knobs)?;
     renderer.upload_post(gpu, shot.post)?;
     renderer.invalidate();
@@ -110,17 +113,7 @@ pub fn save_png(
 ) -> Result<()> {
     let (w, h) = (renderer.width, renderer.height);
     let rgb = read_rgb(gpu, renderer)?;
-
-    let file = std::fs::File::create(out)
-        .with_context(|| format!("creating {}", out.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    if let Some(p) = provenance {
-        // Compressed: the JSON is a couple of kilobytes and deflates to a third.
-        enc.add_ztxt_chunk(PNG_KEYWORD.to_string(), p.to_json())?;
-    }
-    enc.write_header()?.write_image_data(&rgb)?;
+    write_png(out, w, h, &rgb, provenance)?;
     eprintln!(
         "wrote {} ({w}x{h}, {} spp{})",
         out.display(),
@@ -128,6 +121,61 @@ pub fn save_png(
         if provenance.is_some() { ", provenance embedded" } else { "" }
     );
     Ok(())
+}
+
+/// Write 8-bit sRGB pixels, making the folder they go in if it is not there.
+///
+/// Encoded in memory first, so that a failure leaves no half-written image
+/// behind and none is lost in a destructor, where a file has nobody to tell.
+pub fn write_png(
+    out: &Path,
+    w: u32,
+    h: u32,
+    rgb: &[u8],
+    provenance: Option<&Provenance>,
+) -> Result<()> {
+    prepare_out(out)?;
+    let mut bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut bytes, w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    if let Some(p) = provenance {
+        // Compressed: the JSON is a couple of kilobytes and deflates to a third.
+        enc.add_ztxt_chunk(PNG_KEYWORD.to_string(), p.to_json())?;
+    }
+    let mut writer = enc.write_header().context("encoding the PNG")?;
+    writer.write_image_data(rgb).context("encoding the PNG")?;
+    writer.finish().context("encoding the PNG")?;
+    std::fs::write(out, bytes).with_context(|| format!("writing {}", out.display()))
+}
+
+/// Check that `out` can name a file, and make the folder it goes in.
+fn prepare_out(out: &Path) -> Result<()> {
+    if cfg!(windows) {
+        if let Some(c) = forbidden_on_windows(&out.to_string_lossy()) {
+            anyhow::bail!("{}: Windows does not allow {c:?} in a file name", out.display());
+        }
+    }
+    match out.parent() {
+        Some(dir) => std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating {}", dir.display())),
+        None => Ok(()),
+    }
+}
+
+/// The first character of `path` that Windows would not take in a file name.
+///
+/// Most of them fail by themselves, if obscurely. A colon does not: `12:30.png`
+/// is a hidden stream called `30.png` on an empty file called `12`, and writing
+/// it succeeds.
+fn forbidden_on_windows(path: &str) -> Option<char> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut chars = path.chars();
+    let rest = match (chars.next(), chars.next()) {
+        (Some(d), Some(':')) if d.is_ascii_alphabetic() => chars.as_str(),
+        _ => path,
+    };
+    rest.chars().find(|c| c.is_control() || r#"<>:"|?*"#.contains(*c))
 }
 
 /// Accumulate `shot` and return the display-ready 8-bit sRGB pixels, row-major,
@@ -325,4 +373,41 @@ pub fn summarise(label: &str, mut times: Vec<Timing>, rays: u64) {
         trace[trace.len() / 2],
         frame[frame.len() / 2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset::WorldRef;
+
+    #[test]
+    fn a_colon_is_only_allowed_after_a_drive_letter() {
+        let bad = forbidden_on_windows;
+        assert_eq!(bad(r"C:\Users\me\Pictures\shot.png"), None);
+        assert_eq!(bad(r"\\?\D:\renders\shot.png"), None);
+        assert_eq!(bad(r"\\server\share\shot.png"), None);
+        assert_eq!(bad("renders/shot.png"), None);
+        assert_eq!(bad("renders/12:30.png"), Some(':'));
+        assert_eq!(bad(r"C:\renders\12:30.png"), Some(':'));
+        assert_eq!(bad("what?.png"), Some('?'));
+    }
+
+    /// The folder does not exist on a fresh checkout, and the save's path is
+    /// whatever the player called their world and themselves.
+    #[test]
+    fn an_image_saves_into_a_new_folder_whatever_the_world_is_called() {
+        let dir = std::env::temp_dir().join(format!("mcrender-png-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("renders").join("žluť.png");
+        let prov = Provenance {
+            world: Some(WorldRef {
+                save: r"C:\Users\Miloš\saves\Nový svět 🌍".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        write_png(&out, 2, 1, &[255, 0, 0, 0, 0, 255], Some(&prov)).unwrap();
+        assert_eq!(Provenance::from_png(&out).unwrap(), prov);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

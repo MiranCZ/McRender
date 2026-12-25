@@ -2,7 +2,7 @@
 """Regenerate docs/FORMAT-26.2.md's measurements from the real jars.
 
 Nothing here is guesswork about the format: it reads the server jar
-pregen.sh downloaded and your own client jar, and reports what is actually in them. Run after a Minecraft version
+`mcrender pregen` downloaded and your own client jar, and reports what is actually in them. Run after a Minecraft version
 bump to see what moved.
 
     scripts/recon.py worlds/alpha ~/.minecraft/versions/26.2/26.2.jar

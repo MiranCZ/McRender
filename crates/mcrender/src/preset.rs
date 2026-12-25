@@ -98,8 +98,21 @@ pub struct Provenance {
 pub const PNG_KEYWORD: &str = "mcrender";
 
 impl Provenance {
+    /// In ASCII, with anything else escaped. PNG text is Latin-1, and a world
+    /// saved under a name with any other letter in it could not be exported.
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+        let json = serde_json::to_string(self).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+        let mut out = String::with_capacity(json.len());
+        for c in json.chars() {
+            if c.is_ascii() {
+                out.push(c);
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+        out
     }
 
     /// Read back what [`crate::capture::shoot`] embedded.

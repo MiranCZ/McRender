@@ -1,7 +1,8 @@
 # Using McRender
 
 Every command runs from the repository root, because shaders, looks and the
-asset cache are found relative to it. A software GPU is refused, because
+asset cache are found relative to it. (Starting the built program itself, by
+double-clicking it for example, finds the repository it was built in.) A software GPU is refused, because
 `llvmpipe` reports a 128 MiB storage-buffer cap that would silently constrain
 the voxel volume; `MCRENDER_ALLOW_SOFTWARE=1` overrides that if you really want
 it. How the renderer works, and what it costs, is in
@@ -30,7 +31,7 @@ the bake. Features run over 3x3 neighbourhoods in nine interleaved phases, so
 trees cross chunk borders. The 8 km horizon never generates a chunk at all: it
 comes from Pumpkin's surface-height estimator. On a 20-thread desktop the whole
 world takes ~5 s and peaks at ~1.2 GB of RAM, and a default 1080p image is done
-in under 20 s. The same scene through `scripts/pregen.sh` would be ~262k chunks,
+in under 20 s. The same scene through `pregen` would be ~262k chunks,
 ~8 minutes and ~3.7 GB on disk, almost all of it for the horizon.
 
 Choosing the view runs in three stages, each more expensive per candidate and
@@ -110,7 +111,7 @@ on a worker thread with a progress bar over the regions it is reading (the only
 count known before a file is opened) and a cancel that stops it mid-way.
 
 **Worlds it can read.** Anything with an overworld region directory: a
-`pregen.sh` output, or a save folder straight out of `~/.minecraft/saves`. Drop a
+`pregen` output, or a save folder straight out of `.minecraft/saves`. Drop a
 folder or a `.zip` anywhere on the window, paste a path, or let it scan the usual
 locations. A folder is registered where it lies and never copied — nothing here
 writes into your save. A zip is unpacked under `worlds/`.
@@ -133,7 +134,7 @@ slow only the first time — 1.05 M chunks over a 15 GB save takes about 18 s.
 `cargo run --release -p mcbake --example scout -- worlds/alpha` prints the same
 ranking as a table.
 
-**Generating a new world** is in there too, driving the script below. For a seed
+**Generating a new world** is in there too, driving the command below. For a seed
 that has never been generated there is nothing to preview — worldgen *is* the
 expensive step — so the area is chosen as centre, shape and radius rather than on
 a map. Once it exists, the survey map is how you pick within it.
@@ -297,18 +298,15 @@ un-finishes the render through the same single flag.
 
 ## Generating a world
 
-This needs **JDK 25 or newer** (Minecraft 26.2 declares
-`javaVersion.majorVersion: 25`) and `jq`. Nothing else in McRender does.
-
-Worldgen is a shell script rather than a Rust subsystem — it wraps a Java stack
-we do not control. That reasoning still holds; what changed is its other premise,
-that this runs about ten times. The launcher generates worlds now, so it runs
-whenever someone wants a new one. The response was parameters, not a rewrite:
-the launcher spawns this same script and reads Chunky's own log.
+The launcher does this under *Generate a new world*. From the command line, on
+any platform:
 
 ```
-scripts/pregen.sh [options] <seed> <radius-in-blocks> [outdir]
-scripts/pregen.sh 12345 512 worlds/alpha
+cargo run --release -p mcrender -- pregen 12345 512 worlds/alpha
+```
+
+```
+mcrender pregen [options] <seed> <radius-in-blocks> [outdir]
 
   --center X,Z     centre of the generated area, in blocks (default: 0,0)
   --shape S        square|circle|diamond|ellipse|hexagon|pentagon|rectangle|star|triangle
@@ -317,22 +315,32 @@ scripts/pregen.sh 12345 512 worlds/alpha
   --xmx N          server heap, e.g. 8G
 ```
 
-Options are parsed before the positionals, so every invocation that worked before
-means exactly what it did.
+The world goes to `worlds/w<seed>` unless you name a directory.
+`scripts/pregen.sh` still works and takes the same arguments; it only calls this.
 
-It downloads the pinned Minecraft server jar, which Mojang offers to everyone, from
-Mojang's CDN (verifying its SHA-1), installs Fabric plus Chunky/C2ME/Lithium from Modrinth,
-prompts you to accept the Minecraft EULA, pregenerates, and stops. Nothing is
-redistributed; every artifact is fetched onto this machine only.
+This needs **Java 25 or newer**, because Minecraft 26.2 declares
+`javaVersion.majorVersion: 25`, and `curl`, which Windows 10 and later include.
+Nothing else in McRender needs either. Java is looked for in `JAVA_HOME`, on the
+`PATH`, in the usual install folders, and among the runtimes the Minecraft launcher
+and Prism download for the game itself, so having played 26.2 is normally enough.
 
-It is **bash, not fish** — the server needs a FIFO on stdin so Chunky commands can
-be sent and a clean `stop` issued afterwards, and fish has no `exec 3<>` handling.
+It asks you to accept the Minecraft EULA, downloads the pinned Minecraft server jar,
+which Mojang offers to everyone, from Mojang's CDN (verifying its SHA-1), installs
+Fabric plus Chunky/C2ME/Lithium from Modrinth, pregenerates, and stops the server.
+Nothing is redistributed; every artifact is fetched onto this machine only.
+Downloads are idempotent, so running it again in the same directory is quick.
 
-Downloads are idempotent, and accepting the EULA is deliberately a distinct act:
-a non-interactive run with no `--accept-eula` finishes every download and exits 2
-rather than accepting a licence on your behalf. The launcher passes that flag only
-after you have ticked a box next to the licence link — the tty check and the
-checkbox are two ways of establishing the same thing, that a human was asked.
+Accepting the EULA is deliberately a distinct act: a non-interactive run with no
+`--accept-eula` exits 2, before downloading anything, rather than accepting a licence
+on your behalf. The launcher passes that flag only after you have ticked a box next to
+the licence link — the tty check and the checkbox are two ways of establishing the
+same thing, that a human was asked.
+
+The launcher runs this same command as a separate process, and leaves its output in
+`pregen.out` and the server's in `pregen.log`, both in the world's directory. Closing
+McRender does not interrupt it; closing the terminal it was started from does.
+*Stop generating* has the server save and shut down,
+which can take a minute: killing it could tear a region file.
 
 To re-measure the asset formats after a Minecraft version bump:
 
@@ -341,7 +349,12 @@ To re-measure the asset formats after a Minecraft version bump:
 scripts/recon.py worlds/alpha ~/.minecraft/versions/26.2/26.2.jar
 ```
 
+On Windows that is `py scripts\recon.py worlds\alpha %APPDATA%\.minecraft\versions\26.2\26.2.jar`
+in a Command Prompt. Where an example here ends a line with `\`, write it as one line.
+
 ## Headless capture
+
+`--out` is relative to where you run it, and a folder that is not there is made.
 
 ```
 cargo run --release -p mcrender -- shoot worlds/alpha \

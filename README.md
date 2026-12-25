@@ -78,9 +78,9 @@ The image keeps improving for as long as you hold still.
 
 ## Limits
 
-- Developed and tested on Linux with an NVIDIA GPU. It uses `wgpu`, so Windows,
-  macOS and AMD may work, but nobody has checked. World generation through the
-  real Minecraft server (`scripts/pregen.sh`) needs `bash`.
+- Developed and tested on Linux with an NVIDIA GPU. Windows should work
+  too, and CI runs the tests there, but it has had far less use. macOS and AMD may
+  work; nobody has checked.
 - Built for Minecraft 26.2. Blocks it does not know are left out, and it tells
   you which.
 - Landscapes only: no mobs, players or items. Blocks the game draws in code, such
@@ -104,7 +104,7 @@ crates/mcbake/    .mca + materials -> sparse shell volume + biome tint grid
 crates/mcpumpkin/ in-memory worldgen via Pumpkin, for `scenic`: window + estimated horizon
 crates/mcrender/  wgpu app: launcher, renderer, knobs, presets, export; owns the CLI
 shaders/          *.wgsl, composed by naga_oil, hot-reloaded
-scripts/          pregen.sh, recon.py
+scripts/          recon.py; pregen.sh, a shortcut for `mcrender pregen`
 assets/looks/     shipped presets
 assets/cams/      camera bookmarks
 docs/             usage, rendering notes, file formats

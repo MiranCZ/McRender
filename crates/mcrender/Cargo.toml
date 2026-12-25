@@ -30,6 +30,7 @@ png.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 zip.workspace = true

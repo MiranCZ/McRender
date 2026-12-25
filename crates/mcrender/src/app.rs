@@ -212,7 +212,7 @@ struct State {
     /// reason as `import`: it is what makes choosing a bake window possible, so
     /// blocking it behind a bake would be backwards.
     survey: Option<crate::job::Job<(PathBuf, mcbake::survey::SurveyMap)>>,
-    /// A running `pregen.sh`. A child process rather than a thread, polled on
+    /// A running `mcrender pregen`. A child process rather than a thread, polled on
     /// the UI thread because tailing a log file once a second is not work.
     pregen: Option<crate::pregen::Run>,
     /// Absent until a world has been baked.
@@ -235,7 +235,8 @@ struct State {
     looks: Vec<(String, PathBuf)>,
     cams: Vec<(String, PathBuf)>,
     listed_at: Instant,
-    notice: String,
+    /// What the last save, load or export came to, and whether it failed.
+    notice: Result<String, String>,
 }
 
 impl App {
@@ -293,9 +294,17 @@ impl ApplicationHandler for App {
 
 impl State {
     fn new(event_loop: &ActiveEventLoop, boot: Boot, init: Option<ViewerInit>) -> Result<Self> {
-        let attrs = Window::default_attributes()
-            .with_title("McRender")
-            .with_inner_size(winit::dpi::LogicalSize::new(1600, 900));
+        // Not larger than the screen, which 1600x900 is on a laptop once Windows
+        // has scaled it by 150%: the bottom of the window would start off it.
+        let mut size = winit::dpi::LogicalSize::new(1600.0, 900.0);
+        if let Some(m) = event_loop.primary_monitor() {
+            let screen = m.size().to_logical::<f64>(m.scale_factor());
+            if screen.width > 0.0 && screen.height > 0.0 {
+                size.width = (screen.width * 0.9).min(size.width);
+                size.height = (screen.height * 0.85).min(size.height);
+            }
+        }
+        let attrs = Window::default_attributes().with_title("McRender").with_inner_size(size);
         let window = Arc::new(event_loop.create_window(attrs)?);
 
         let gpu = pollster::block_on(Gpu::new(window.clone()))?;
@@ -346,7 +355,7 @@ impl State {
             looks: preset::list_json(LOOKS_DIR),
             cams: preset::list_json(CAMS_DIR),
             listed_at: Instant::now(),
-            notice: String::new(),
+            notice: Ok(String::new()),
         };
 
         if let Some(init) = init {
@@ -428,6 +437,10 @@ impl State {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // Windows reports a minimised window as one of no size. Following it
+            // there would throw away the accumulated image, and an export would
+            // be a single pixel.
+            WindowEvent::Resized(size) if size.width == 0 || size.height == 0 => {}
             WindowEvent::Resized(size) => {
                 self.gpu.configure_surface(size.width, size.height);
                 if let Some(scene) = self.scene.as_mut() {
@@ -537,6 +550,13 @@ impl State {
     }
 
     fn render(&mut self) -> Result<()> {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            // Minimised: there is no surface to acquire a frame from, and nothing
+            // else to wait on, so do not spin.
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(());
+        }
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
@@ -663,7 +683,7 @@ impl State {
         }
         scene.render.finished = true;
         if scene.render.auto_save {
-            scene.pending_export = Some(PathBuf::from(shot_name));
+            scene.pending_export = Some(shot_path(&shot_name));
         }
     }
 
@@ -792,7 +812,7 @@ impl State {
         if run.poll() {
             return;
         }
-        // The script has exited. Whether it finished or failed, the world
+        // The command has exited. Whether it finished or failed, the world
         // directory is worth re-listing: a partial run still leaves regions.
         let dir = run.outdir.clone();
         self.launcher.status = match run.finished {
@@ -801,7 +821,8 @@ impl State {
                 crate::convergence::human(took)
             ),
             None => format!(
-                "generation stopped early — see {}",
+                "{}\n(the whole transcript is in {})",
+                run.error().unwrap_or_else(|| "generation stopped early".into()),
                 dir.join("pregen.out").display()
             ),
         };
@@ -1037,13 +1058,12 @@ impl State {
             let camera = &mut scene.camera;
             let looks = &*looks;
             let cams = &*cams;
-            let notice = &*notice;
             let map_open = &mut scene.map.open;
             let launcher_open = &mut launcher.open;
 
             egui::Window::new("McRender")
                 .default_width(330.0)
-                .show(ctx, |ui| {
+                .show(ctx, |ui| scroll_to_fit(ui, |ui| {
                     ui.label(format!(
                         "cpu {:.1} ms ({:.0} fps)   {w}x{h}   {vram:.0} MiB",
                         frame_ms,
@@ -1307,9 +1327,7 @@ impl State {
                                 ui.add(egui::TextEdit::singleline(shot_name).desired_width(190.0));
                                 export = ui.button("export PNG").clicked();
                             });
-                            if !notice.is_empty() {
-                                ui.small(notice);
-                            }
+                            show_notice(ui, notice);
                         });
 
                     egui::CollapsingHeader::new("Debug").show(ui, |ui| {
@@ -1328,7 +1346,7 @@ impl State {
 
                     ui.separator();
                     ui.small("right-drag to look · WASD · space/ctrl · shift to boost · M map · L world · esc to quit");
-                });
+                }));
         }
 
         if let Some(pos) = scene.map.ui(ctx, &scene.camera) {
@@ -1343,7 +1361,7 @@ impl State {
     /// The render panel. Closing it leaves render mode: the window being open
     /// and the mode being active are the same fact, not two that can disagree.
     fn render_window(&mut self, ctx: &egui::Context) {
-        let Self { scene, shot_name, frame_ms, .. } = self;
+        let Self { scene, shot_name, frame_ms, notice, .. } = self;
         let Some(scene) = scene.as_mut() else { return };
         if scene.mode != Mode::Render {
             return;
@@ -1436,12 +1454,14 @@ impl State {
                             stop = ui.button("stop here").clicked();
                         }
                     });
+                    show_notice(ui, notice);
                     ui.small("esc or F12 to leave · the camera is frozen while rendering");
                 });
         }
 
         if save {
-            scene.pending_export = Some(PathBuf::from(shot_name.clone()));
+            *notice = Ok(String::new());
+            scene.pending_export = Some(shot_path(shot_name));
         }
         if stop {
             scene.render.finished = true;
@@ -1460,14 +1480,14 @@ impl State {
     }
 
     fn handle_actions(&mut self, acts: Actions) {
-        fn say(r: Result<String>) -> String {
-            r.unwrap_or_else(|e| format!("{e:#}"))
+        fn say(r: Result<String>) -> Result<String, String> {
+            r.map_err(|e| format!("{e:#}"))
         }
         // Cleared when a new action starts, not every frame: `export` defers its
         // message to `flush_export` a moment later, and the old one sitting
         // there in the meantime reads as that export's result.
         if acts.acted() {
-            self.notice.clear();
+            self.notice = Ok(String::new());
         }
         if acts.toggle_render {
             self.set_mode(match self.scene.as_ref().map(|s| s.mode) {
@@ -1510,7 +1530,7 @@ impl State {
             // encoder is submitted, so reading the post texture now would grab
             // the previous frame while stamping this frame's sample count into
             // the provenance.
-            let shot = PathBuf::from(self.shot_name.clone());
+            let shot = shot_path(&self.shot_name);
             if let Some(scene) = self.scene.as_mut() {
                 scene.pending_export = Some(shot);
             }
@@ -1525,17 +1545,101 @@ impl State {
     fn flush_export(&mut self) {
         let Some(scene) = self.scene.as_mut() else { return };
         let Some(path) = scene.pending_export.take() else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         // Exports what is on screen, samples and all, rather than re-rendering:
         // the accumulated image is the one being judged.
         let scene = self.scene.as_ref().expect("checked just above");
         let prov = self.provenance(scene);
         self.notice = match crate::capture::save_png(&self.gpu, &scene.renderer, Some(&prov), &path)
         {
-            Ok(()) => format!("wrote {} at {} spp", path.display(), prov.samples),
-            Err(e) => format!("{e:#}"),
+            Ok(()) => Ok(format!("wrote {} at {} spp", path.display(), prov.samples)),
+            Err(e) => {
+                eprintln!("export failed: {e:#}");
+                Err(format!("not saved: {e:#}"))
+            }
         };
+    }
+}
+
+/// The file an export box names, spelled out in full: what is typed is relative
+/// to wherever the program was started, and the message has to say where the
+/// image went.
+fn shot_path(typed: &str) -> PathBuf {
+    let mut path = PathBuf::from(typed.trim());
+    if path.file_name().is_some() && path.extension().is_none() {
+        path.set_extension("png");
+    }
+    std::path::absolute(&path).unwrap_or(path)
+}
+
+fn show_notice(ui: &mut egui::Ui, notice: &Result<String, String>) {
+    match notice {
+        Ok(n) if n.is_empty() => {}
+        Ok(n) => {
+            ui.small(n);
+        }
+        Err(e) => {
+            ui.colored_label(egui::Color32::from_rgb(255, 120, 120), e);
+        }
+    }
+}
+
+/// Lay out a panel that scrolls once it is taller than the screen.
+///
+/// The knobs are about 900 points tall and the export button is at the bottom of
+/// them, which a laptop at the 150% scaling Windows defaults to cannot show.
+pub fn scroll_to_fit<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    // A window's own default height is 420 points, so the most it may take has to
+    // be said here: the screen, less a title bar and the window's margins.
+    let most = ui.ctx().content_rect().height() - 60.0;
+    egui::ScrollArea::vertical().min_scrolled_height(most).show(ui, add).inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_export_box_names_a_whole_path_to_a_png() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(shot_path(" renders/shot.png "), cwd.join("renders/shot.png"));
+        assert_eq!(shot_path("hero"), cwd.join("hero.png"));
+        assert_eq!(shot_path("hero.PNG"), cwd.join("hero.PNG"));
+    }
+
+    /// Where a panel of `rows` lines ends up on a screen of `height` points.
+    fn panel(height: f32, rows: usize, scrolls: bool) -> egui::Rect {
+        let ctx = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        // The first frames only measure.
+        for _ in 0..5 {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, height),
+                )),
+                ..Default::default()
+            });
+            let body = |ui: &mut egui::Ui| {
+                for i in 0..rows {
+                    ui.label(format!("row {i}"));
+                }
+            };
+            let shown = egui::Window::new("panel").show(&ctx, |ui| {
+                if scrolls { scroll_to_fit(ui, body) } else { body(ui) }
+            });
+            rect = shown.expect("open").response.rect;
+            let _ = ctx.end_pass();
+        }
+        rect
+    }
+
+    /// Off the bottom of the screen is where the export button was on a laptop:
+    /// 1080 lines at 150% leave 720 points, less the title bar and the taskbar.
+    #[test]
+    fn a_long_panel_stays_on_a_short_screen_and_is_unchanged_on_a_tall_one() {
+        assert!(panel(650.0, 45, false).bottom() > 800.0, "the problem has gone away by itself");
+        assert!(panel(650.0, 45, true).bottom() <= 650.0);
+        assert_eq!(panel(1080.0, 45, true), panel(1080.0, 45, false));
+        assert_eq!(panel(650.0, 5, true), panel(650.0, 5, false));
     }
 }

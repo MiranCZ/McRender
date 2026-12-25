@@ -2180,6 +2180,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sha1",
  "wgpu",
  "winit",
  "zip 2.4.2",

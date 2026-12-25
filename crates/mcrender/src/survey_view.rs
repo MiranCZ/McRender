@@ -80,7 +80,8 @@ impl SurveyView {
         // Scroll zooms about the pointer, so the thing under the cursor stays
         // under it -- panning afterwards to recover is what makes a map tiring.
         if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            // Taken, not read: the panel around this scrolls on a small screen.
+            let scroll = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
             if scroll != 0.0 {
                 let before = resp.hover_pos().map(|p| screen_to_world(p, rect, *pan, *zoom));
                 *zoom = (*zoom * (1.0 + scroll * 0.002)).clamp(

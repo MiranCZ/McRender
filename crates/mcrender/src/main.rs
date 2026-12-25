@@ -14,6 +14,7 @@ mod prepare;
 mod preset;
 mod renderer;
 mod scenic;
+mod server;
 mod shaders;
 mod survey_view;
 mod timing;
@@ -75,7 +76,7 @@ enum Cmd {
     },
     /// Open the interactive viewer on a generated save.
     View {
-        /// Save directory produced by scripts/pregen.sh (contains `world/`).
+        /// Save folder, or a directory `pregen` made (contains `world/`).
         save: String,
         /// Directory of .wgsl sources, watched for hot reload.
         #[arg(long, default_value = "shaders")]
@@ -274,6 +275,35 @@ enum Cmd {
         #[command(flatten)]
         assets: AssetArgs,
     },
+    /// Generate a world with the real Minecraft server, to `view` or `shoot`.
+    ///
+    /// Needs Java 25 or newer and the network. Downloads the server from Mojang
+    /// once you have accepted Minecraft's EULA, then Fabric and Chunky, and
+    /// reuses all of it when run again.
+    Pregen {
+        /// World seed.
+        #[arg(allow_negative_numbers = true)]
+        seed: String,
+        /// Radius of the generated area, in blocks.
+        radius: u32,
+        /// Where to put the world. Defaults to `worlds/w<seed>`.
+        outdir: Option<std::path::PathBuf>,
+        /// Centre of the generated area, `x,z`. Defaults to the world border's.
+        #[arg(long, allow_hyphen_values = true)]
+        center: Option<String>,
+        #[arg(long, default_value = "square", value_parser = launcher::SHAPES)]
+        shape: String,
+        /// Order the chunks are visited in.
+        #[arg(long, default_value = "region",
+              value_parser = ["concentric", "loop", "spiral", "csv", "region"])]
+        pattern: String,
+        /// Assert that the user has accepted Minecraft's EULA.
+        #[arg(long)]
+        accept_eula: bool,
+        /// Server heap.
+        #[arg(long, default_value = "8G")]
+        xmx: String,
+    },
     /// Print the settings embedded in a PNG this tool wrote.
     Read {
         image: String,
@@ -308,10 +338,23 @@ fn parent_dir(save: &str) -> std::path::PathBuf {
 /// directory, anything with a separator or extension is a path.
 fn resolve(dir: &str, name: &str) -> std::path::PathBuf {
     let p = std::path::Path::new(name);
-    if p.extension().is_some() || name.contains('/') {
+    if p.extension().is_some() || has_separator(name, cfg!(windows)) {
         return p.to_path_buf();
     }
     std::path::Path::new(dir).join(format!("{name}.json"))
+}
+
+fn has_separator(name: &str, windows: bool) -> bool {
+    name.contains('/') || (windows && name.contains(['\\', ':']))
+}
+
+/// The nearest directory above the program that has the shaders in it.
+///
+/// Everything is found relative to the working directory, which is the
+/// repository when the launcher is started with `cargo run` and
+/// `target/release` when it is started by double-clicking it there.
+fn repository_of(exe: &std::path::Path) -> Option<&std::path::Path> {
+    exe.ancestors().skip(1).find(|d| d.join("shaders/trace.wgsl").is_file())
 }
 
 fn parse_pair<T: std::str::FromStr>(s: &str, sep: &str, what: &str) -> Result<(T, T)>
@@ -380,6 +423,12 @@ fn sheet_grid(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
+        // Only here, where no argument can be relative to where we started.
+        if !std::path::Path::new("shaders").is_dir() {
+            if let Some(root) = std::env::current_exe().ok().as_deref().and_then(repository_of) {
+                std::env::set_current_dir(root)?;
+            }
+        }
         // Defaults deliberately identical to `AssetArgs`, so the launcher and a
         // bare `view` compile the same tables into the same cache.
         return app::App::new(
@@ -574,6 +623,27 @@ fn main() -> Result<()> {
                 },
                 &assets,
             )
+        }
+
+        Cmd::Pregen { seed, radius, outdir, center, shape, pattern, accept_eula, xmx } => {
+            let center = match &center {
+                Some(c) => {
+                    let (x, z) = parse_pair::<i32>(c, ",", "--center")?;
+                    Some([x, z])
+                }
+                None => None,
+            };
+            let outdir = outdir.unwrap_or_else(|| server::default_outdir(&seed));
+            server::run(&server::Options {
+                seed,
+                radius,
+                center,
+                shape,
+                pattern,
+                accept_eula,
+                xmx,
+                outdir,
+            })
         }
 
         Cmd::Read { image } => {
@@ -845,3 +915,47 @@ fn main() -> Result<()> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_windows_path_is_a_path_and_a_bare_name_is_a_bookmark() {
+        assert!(has_separator(r"looks\mine", true));
+        assert!(has_separator("C:mine", true));
+        assert!(has_separator("looks/mine", true));
+        assert!(!has_separator("golden-hour", true));
+        // A backslash is an ordinary character everywhere else.
+        assert!(!has_separator(r"looks\mine", false));
+    }
+
+    #[test]
+    fn the_repository_is_found_from_the_program_inside_it() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(repository_of(&root.join("target/release/mcrender")), Some(root.as_path()));
+        assert_eq!(repository_of(std::path::Path::new("/nowhere/mcrender")), None);
+    }
+
+    /// The forms `scripts/pregen.sh` has always accepted.
+    #[test]
+    fn pregen_takes_what_the_script_took() {
+        let parse = |args: &[&str]| {
+            let argv = ["mcrender", "pregen"].iter().chain(args);
+            match Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}")).cmd {
+                Some(Cmd::Pregen { seed, radius, center, shape, .. }) => {
+                    (seed, radius, center, shape)
+                }
+                _ => panic!("not a pregen command"),
+            }
+        };
+        let square = || "square".to_string();
+        assert_eq!(parse(&["12345", "512", "worlds/alpha"]), ("12345".into(), 512, None, square()));
+        assert_eq!(parse(&["-5", "512"]), ("-5".into(), 512, None, square()));
+        assert_eq!(
+            parse(&["--center", "-3600,-2100", "--shape", "circle", "12345", "1024", "worlds/g"]),
+            ("12345".into(), 1024, Some("-3600,-2100".into()), "circle".into())
+        );
+        assert_eq!(parse(&["--accept-eula", "1", "2"]), ("1".into(), 2, None, square()));
+    }
+}

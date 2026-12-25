@@ -197,4 +197,4 @@ override from `effects` if present → `grass_color_modifier` special cases
 
 `version.json` declares `javaVersion.majorVersion: 25`. Java 21 launches and then
 fails deep inside worldgen on a class-file version error rather than at startup,
-so `scripts/pregen.sh` checks the version up front.
+so `pregen` checks the version up front.

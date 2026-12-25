@@ -1,18 +1,18 @@
-//! Driving `scripts/pregen.sh` and reading what it is doing.
+//! Driving `mcrender pregen` from the launcher and reading what it is doing.
 //!
-//! The script stays the thing that runs: JDK probing, Mojang manifest
-//! resolution with SHA-1, the Fabric meta API and four Modrinth lookups are a
-//! Java stack we do not control, and reimplementing them here is the cost the
-//! script's own header warns about. What it needed was parameters and a way to
-//! be told the EULA was accepted, not a rewrite.
+//! The work itself is in [`crate::server`]. It runs as a second copy of this
+//! program rather than on a thread, so that closing the window does not abandon
+//! a server halfway through a world: the child sees it through and shuts it
+//! down either way.
 //!
 //! Progress comes out of `pregen.log`, which Chunky writes once a second and
 //! which already carries everything a progress bar wants -- percentage, ETA,
-//! rate -- and rather more than the script's own `grep` keeps.
+//! rate -- and rather more than the command itself prints.
 
 use anyhow::{Context, Result};
 use std::{
-    io::{Read, Seek, SeekFrom},
+    ffi::OsString,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -129,8 +129,8 @@ pub fn read_task(outdir: &Path) -> Option<Task> {
     };
     Some(Task {
         world: get("world")?.to_string(),
-        // `cancelled=true` appears on completed runs too, because the script
-        // issues `stop` as soon as the task finishes. It is information, not an
+        // `cancelled=true` appears on completed runs too, because
+        // `stop` is issued as soon as the task finishes. It is information, not an
         // error, and nothing here should treat it as one.
         cancelled: get("cancelled") == Some("true"),
         center: [get("center-x")?.parse().ok()?, get("center-z")?.parse().ok()?],
@@ -151,19 +151,75 @@ pub struct Request {
     pub outdir: PathBuf,
 }
 
-/// A running `pregen.sh`, and everything read back out of it.
+impl Request {
+    /// The command line that asks for this world.
+    fn args(&self, accept_eula: bool) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec!["pregen".into()];
+        if let Some([x, z]) = self.center {
+            args.push(format!("--center={x},{z}").into());
+        }
+        args.push(format!("--shape={}", self.shape).into());
+        if accept_eula {
+            args.push("--accept-eula".into());
+        }
+        // The seed is free text, and may start with a dash.
+        args.push("--".into());
+        args.push((&self.seed).into());
+        args.push(self.radius.to_string().into());
+        args.push((&self.outdir).into());
+        args
+    }
+}
+
+/// A growing log file, read forward one complete line at a time.
+///
+/// As bytes, because Java writes a redirected log in the system's code page: on
+/// a Windows that is not set to English one accented letter is not UTF-8, and
+/// insisting that it were would stop the progress at that line for good.
+pub struct Log {
+    path: PathBuf,
+    /// Where the last read stopped.
+    offset: u64,
+    /// The unterminated remainder of the last read.
+    tail: Vec<u8>,
+}
+
+impl Log {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, offset: 0, tail: Vec::new() }
+    }
+
+    /// Every line completed since the last call.
+    pub fn lines(&mut self) -> Vec<String> {
+        let Ok(mut f) = std::fs::File::open(&self.path) else { return Vec::new() };
+        // A log that shrank was restarted, so start over rather than seeking
+        // past the end of a fresh one.
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            self.offset = 0;
+            self.tail.clear();
+        }
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        self.offset += f.read_to_end(&mut self.tail).unwrap_or(0) as u64;
+        let Some(end) = self.tail.iter().rposition(|&b| b == b'\n') else { return Vec::new() };
+        let done: Vec<u8> = self.tail.drain(..=end).collect();
+        String::from_utf8_lossy(&done).lines().map(str::to_string).collect()
+    }
+}
+
+/// A running `mcrender pregen`, and everything read back out of it.
 pub struct Run {
     child: Child,
-    log: PathBuf,
-    /// Where the last read of the log stopped, so a growing file is only ever
-    /// read forward.
-    offset: u64,
-    tail: String,
+    log: Log,
     polled: Instant,
     pub outdir: PathBuf,
     pub progress: Option<Progress>,
     pub finished: Option<(u64, Duration)>,
     pub note: String,
+    /// Asked to stop, which takes a while and has to stay on screen while it does.
+    stopping: bool,
     pub started: Instant,
 }
 
@@ -171,32 +227,31 @@ pub struct Run {
 /// faster is syscalls for nothing.
 const POLL: Duration = Duration::from_millis(700);
 
+/// This program, to run again.
+///
+/// Linux gives a binary that was rebuilt while running a name that no longer
+/// exists, which would break the button for anyone working on this; the link in
+/// `/proc` still leads to it.
+fn this_program() -> std::io::Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        return Ok("/proc/self/exe".into());
+    }
+    std::env::current_exe()
+}
+
 impl Run {
-    /// Spawn the script.
+    /// Start generating.
     ///
     /// `accept_eula` is passed through only when the user has actually ticked
-    /// the box; without it the script refuses non-interactively, which is the
+    /// the box; without it the command refuses non-interactively, which is the
     /// behaviour that makes acceptance a distinct act rather than a default.
     pub fn spawn(req: &Request, accept_eula: bool) -> Result<Self> {
-        let script = Path::new("scripts/pregen.sh");
-        anyhow::ensure!(
-            script.is_file(),
-            "{} is missing -- generation runs the project's own script",
-            script.display()
-        );
         std::fs::create_dir_all(&req.outdir)
             .with_context(|| format!("creating {}", req.outdir.display()))?;
-
-        let mut cmd = Command::new("bash");
-        cmd.arg(script);
-        if let Some(c) = req.center {
-            cmd.arg("--center").arg(format!("{},{}", c[0], c[1]));
-        }
-        cmd.arg("--shape").arg(&req.shape);
-        if accept_eula {
-            cmd.arg("--accept-eula");
-        }
-        cmd.arg(&req.seed).arg(req.radius.to_string()).arg(&req.outdir);
+        // The last run's log would otherwise be read as this one's until the
+        // server is up, and a finished one says "finished".
+        let log = req.outdir.join("pregen.log");
+        std::fs::write(&log, "").with_context(|| format!("creating {}", log.display()))?;
 
         // Redirected to a file rather than piped: an unread pipe fills and
         // blocks the child, and this way the whole transcript is on disk where
@@ -205,80 +260,86 @@ impl Run {
         let f = std::fs::File::create(&out)
             .with_context(|| format!("creating {}", out.display()))?;
         let err = f.try_clone()?;
-        cmd.stdin(Stdio::null()).stdout(Stdio::from(f)).stderr(Stdio::from(err));
 
-        let child = cmd.spawn().with_context(|| format!("running {}", script.display()))?;
+        let child = Command::new(this_program()?)
+            .args(req.args(accept_eula))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(f))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .context("starting the generator")?;
         Ok(Self {
             child,
-            log: req.outdir.join("pregen.log"),
-            offset: 0,
-            tail: String::new(),
+            log: Log::new(log),
             polled: Instant::now() - POLL,
             outdir: req.outdir.clone(),
             progress: None,
             finished: None,
             note: "starting the server…".into(),
+            stopping: false,
             started: Instant::now(),
         })
     }
 
-    /// Read whatever the log has gained. Returns false once the script has exited.
+    /// Read whatever the log has gained. Returns false once the command has
+    /// exited.
     pub fn poll(&mut self) -> bool {
-        if self.polled.elapsed() >= POLL {
+        let running = !matches!(self.child.try_wait(), Ok(Some(_)));
+        // Once more after it has gone, or the line that says it finished is lost
+        // when it exits between two polls.
+        if !running || self.polled.elapsed() >= POLL {
             self.polled = Instant::now();
             self.read_log();
         }
-        !matches!(self.child.try_wait(), Ok(Some(_)))
+        running
     }
 
     fn read_log(&mut self) {
-        let Ok(mut f) = std::fs::File::open(&self.log) else { return };
-        // A log that shrank was restarted, so start over rather than seeking
-        // past the end of a fresh one.
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if len < self.offset {
-            self.offset = 0;
-        }
-        if f.seek(SeekFrom::Start(self.offset)).is_err() {
-            return;
-        }
-        let mut buf = String::new();
-        if f.read_to_string(&mut buf).is_err() {
-            return;
-        }
-        self.offset += buf.len() as u64;
-        self.tail.push_str(&buf);
-
-        for line in self.tail.lines() {
-            if let Some(p) = parse_running(line) {
+        for line in self.log.lines() {
+            let note = if let Some(p) = parse_running(&line) {
                 self.progress = Some(p);
-                self.note = "generating".into();
-            } else if let Some(f) = parse_finished(line) {
+                "generating"
+            } else if let Some(f) = parse_finished(&line) {
                 self.finished = Some(f);
-                self.note = "done — stopping the server".into();
+                "done — stopping the server"
             } else if self.progress.is_none()
                 && (line.contains("For help, type") || line.contains("Done ("))
             {
-                self.note = "server up, starting Chunky…".into();
+                "server up, starting Chunky…"
+            } else {
+                continue;
+            };
+            if !self.stopping {
+                self.note = note.into();
             }
-        }
-        // Only the unterminated remainder is worth keeping: a completed line has
-        // already been read, and a save generating for an hour would otherwise
-        // accumulate a megabyte of transcript in memory.
-        if let Some(i) = self.tail.rfind('\n') {
-            self.tail.drain(..=i);
         }
     }
 
     /// Ask the server to stop cleanly.
     ///
-    /// A hard kill mid-write can leave a torn region file, which is exactly why
-    /// the server runs with `sync-chunk-writes=false`. The script's own EXIT
-    /// trap kills the JVM, so terminating the script is the clean path.
+    /// Asked, never killed. A hard kill of the server can leave a torn region
+    /// file, because it runs with `sync-chunk-writes=false`; a hard kill of the
+    /// command would leave the server running with nobody to stop it.
     pub fn stop(&mut self) {
-        self.note = "stopping…".into();
-        let _ = self.child.kill();
+        self.stopping = true;
+        self.note = "stopping the server…".into();
+        if let Some(stdin) = self.child.stdin.as_mut() {
+            let _ = writeln!(stdin, "{}", crate::server::STOP).and_then(|()| stdin.flush());
+        }
     }
+
+    /// Why it failed, in its own words, for a run that has exited.
+    pub fn error(&self) -> Option<String> {
+        let out = std::fs::read(self.outdir.join("pregen.out")).ok()?;
+        last_error(&String::from_utf8_lossy(&out))
+    }
+}
+
+/// The error a transcript ends with. `main` returns it, so it is printed as
+/// `Error: …` with any causes on the lines below.
+fn last_error(transcript: &str) -> Option<String> {
+    let (_, text) = transcript.rsplit_once("Error: ")?;
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" Caused by: ", ": "))
 }
 
 #[cfg(test)]
@@ -357,6 +418,68 @@ mod tests {
         assert!(read_task(Path::new("/nonexistent-mcrender-outdir")).is_none());
     }
 
+    /// What the launcher asks for has to be what the command understands,
+    /// including a Windows path and a seed that looks like a flag.
+    #[test]
+    fn a_request_survives_the_command_line() {
+        use clap::Parser;
+        let req = Request {
+            seed: "-5".into(),
+            radius: 1024,
+            center: Some([-3600, 2100]),
+            shape: "circle".into(),
+            outdir: r"C:\Users\Jan Novák\worlds\new world".into(),
+        };
+        let argv = std::iter::once("mcrender".into()).chain(req.args(true));
+        let cli = crate::Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{e}"));
+        let Some(crate::Cmd::Pregen { seed, radius, center, shape, outdir, accept_eula, .. }) =
+            cli.cmd
+        else {
+            panic!("not a pregen command")
+        };
+        assert_eq!((seed, radius, shape), (req.seed.clone(), 1024, req.shape.clone()));
+        assert_eq!(center.as_deref(), Some("-3600,2100"));
+        assert_eq!(outdir.as_deref(), Some(req.outdir.as_path()));
+        assert!(accept_eula);
+        // Never on its own account.
+        assert!(!req.args(false).iter().any(|a| a == "--accept-eula"));
+    }
+
+    /// Java on a Czech Windows writes its log in code page 1250, and a line can
+    /// be half written when it is read.
+    #[test]
+    fn a_log_that_is_not_utf8_is_still_read_to_the_end() {
+        let path = std::env::temp_dir().join(format!("mcrender-log-{}", std::process::id()));
+        std::fs::write(&path, b"cesta: C:\\Users\\Milo\x9a\r\n").unwrap();
+        let mut log = Log::new(path.clone());
+        assert_eq!(log.lines().len(), 1);
+        assert!(log.lines().is_empty());
+
+        let (a, b) = RUNNING.split_at(90);
+        let append = |s: &str| {
+            let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+            f.write_all(s.as_bytes()).unwrap();
+        };
+        append(a);
+        assert!(log.lines().is_empty(), "half a line is not a line");
+        append(&format!("{b}\r\n"));
+        let lines = log.lines();
+        assert_eq!(lines, [RUNNING]);
+        assert!(parse_running(&lines[0]).is_some());
+
+        // A new run truncates it.
+        std::fs::write(&path, "fresh\n").unwrap();
+        assert_eq!(log.lines(), ["fresh"]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn the_error_shown_is_the_last_one_with_its_causes() {
+        let out = ":: java x\r\nError: downloading y failed\r\n\r\nCaused by:\r\n    no network\r\n";
+        assert_eq!(last_error(out).as_deref(), Some("downloading y failed: no network"));
+        assert_eq!(last_error(":: world at x\n"), None);
+    }
+
     /// Against the whole of a real log, not two lines lifted out of it: a parser
     /// that handles the examples and chokes on the rest is a parser that shows a
     /// frozen progress bar. Skipped when no world has been generated.
@@ -367,7 +490,7 @@ mod tests {
             .map(Path::new)
             .find(|p| p.is_file())
         else {
-            eprintln!("skipping: no pregen log (run scripts/pregen.sh)");
+            eprintln!("skipping: no pregen log (run `mcrender pregen`)");
             return;
         };
         let text = std::fs::read_to_string(log).unwrap();

@@ -2,7 +2,7 @@
 .idea/
 .vscode/
 
-# Generated worlds and everything pregen.sh downloads. Contains Mojang jars and
+# Generated worlds and everything `pregen` downloads. Contains Mojang jars and
 # extracted assets: fetched onto this machine only, never redistributed.
 /worlds
 /assets/blocks

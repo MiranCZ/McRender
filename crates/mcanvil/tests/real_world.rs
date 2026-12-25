@@ -3,7 +3,7 @@
 //! These lock in what `examples/dump_chunk` measured on real data, so a future
 //! Minecraft version that changes the format fails here loudly rather than
 //! producing plausible garbage. Skipped when no world has been generated --
-//! `scripts/pregen.sh 12345 512 worlds/alpha` creates one.
+//! `mcrender pregen 12345 512 worlds/alpha` creates one.
 
 use mcanvil::{
     bits,
@@ -54,7 +54,7 @@ macro_rules! world_or_skip {
         match any_region() {
             Some(v) => v,
             None => {
-                eprintln!("skipping: no generated world (run scripts/pregen.sh)");
+                eprintln!("skipping: no generated world (run `mcrender pregen`)");
                 return;
             }
         }
@@ -266,7 +266,7 @@ fn known_blocks_appear_with_properties_intact() {
 #[test]
 fn level_dat_names_the_save_and_its_data_version() {
     let Some(root) = world_root() else {
-        eprintln!("skipping: no generated world (run scripts/pregen.sh)");
+        eprintln!("skipping: no generated world (run `mcrender pregen`)");
         return;
     };
     let level = mcanvil::level::read_level(&root).expect("reading level.dat");
@@ -276,6 +276,6 @@ fn level_dat_names_the_save_and_its_data_version() {
         Some(EXPECTED_DATA_VERSION),
         "level.dat disagrees with the chunks about which version wrote this save"
     );
-    // `pregen.sh` sets `level-name=world`, so this is not merely non-empty.
+    // `pregen` sets `level-name=world`, so this is not merely non-empty.
     assert_eq!(level.name.as_deref(), Some("world"));
 }
