@@ -584,6 +584,7 @@ impl State {
                 scene.renderer.upload_knobs(&self.gpu, &knobs)?;
                 scene.renderer.invalidate();
             }
+            scene.renderer.follow_lights(&self.gpu, &knobs);
             let post = self.preset.post.to_gpu(self.preset.settings.debug_mode);
             post_changed = scene.last_post.as_ref() != Some(&post);
             if post_changed {
@@ -1074,7 +1075,7 @@ impl State {
                     }
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("{samples} samples accumulated"))
+                            egui::RichText::new(format!("{samples} samples"))
                                 .color(egui::Color32::from_rgb(140, 200, 140)),
                         );
                         ui.with_layout(

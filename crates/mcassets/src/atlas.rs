@@ -220,20 +220,6 @@ impl Atlas {
     pub fn bytes(&self) -> usize {
         self.levels.iter().map(|l| l.len()).sum()
     }
-
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let mut s = 0;
-        let mut c = 0;
-        let mut t = 0;
-        for m in &self.meta {
-            match m.alpha {
-                Alpha::Solid => s += 1,
-                Alpha::Cutout => c += 1,
-                Alpha::Translucent => t += 1,
-            }
-        }
-        (s, c, t)
-    }
 }
 
 #[cfg(test)]

@@ -3,12 +3,13 @@ use crate::{
     convergence::{self, Meter},
     gpu::Gpu,
     knobs::{GpuFrame, GpuKnobs, GpuPost},
+    lights::Lights,
     shaders::{module_to_shader, ShaderSet},
 };
 use anyhow::Result;
 use encase::{ShaderType, UniformBuffer};
 use mcassets::Assets;
-use mcbake::brick::BrickVolume;
+use mcbake::{brick::BrickVolume, lights::LightField};
 use wgpu::util::DeviceExt;
 
 /// Mirrors `struct Volume` in trace.wgsl.
@@ -32,38 +33,47 @@ fn storage_buf(device: &wgpu::Device, label: &str, data: &[u32]) -> wgpu::Buffer
     })
 }
 
-/// The light list, self-describing like the horizon buffer: a count, then
-/// stride-8 records of world position, luma, rgb power and how far the light can
-/// be seen ([`BrickVolume::emitter_reach`]). Luma is precomputed
-/// and floored so no shader-side weight can divide by zero, and a window with
-/// no emitters is just a count of 0.
-fn emitter_words(vol: &BrickVolume, assets: &Assets) -> Vec<u32> {
-    let mut w = Vec::with_capacity(1 + vol.emitters.len() * 8);
-    w.push(vol.emitters.len() as u32);
-    let reach = vol.emitter_reach(&assets.occluders());
-    for (&(pos, mat), reach) in vol.emitters.iter().zip(reach) {
+/// The light list and everything fixed about it, in one buffer: a header of the
+/// light count and where the other three parts start, then
+///
+/// - stride-8 records of world position, luma, rgb power and how far the light
+///   can be seen ([`BrickVolume::emitter_reach`]);
+/// - per light its cluster and its place in it, and the clusters themselves
+///   ([`LightField`]);
+/// - the grid of nearby lights ([`light_grid`]).
+///
+/// Luma is precomputed and floored so no shader-side weight can divide by zero,
+/// and a window with no emitters is just a count of 0.
+fn emitter_words(vol: &BrickVolume, assets: &Assets) -> (Vec<u32>, LightField) {
+    let occludes = assets.occluders();
+    let reach = vol.emitter_reach(&occludes);
+    let mut luma = Vec::with_capacity(vol.emitters.len());
+    let mut w = vec![vol.emitters.len() as u32, 0, 0, 0];
+    for (&(pos, mat), reach) in vol.emitters.iter().zip(&reach) {
         let p = assets.emitter_power(mat);
-        let luma = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).max(1e-4);
-        for v in [
-            pos[0] as f32 + 0.5,
-            pos[1] as f32 + 0.5,
-            pos[2] as f32 + 0.5,
-            luma,
-            p[0],
-            p[1],
-            p[2],
-        ] {
-            w.push(v.to_bits());
-        }
-        w.push(reach);
+        let l = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).max(1e-4);
+        luma.push(l);
+        w.extend(pos.map(|v| (v as f32 + 0.5).to_bits()));
+        w.push(l.to_bits());
+        w.extend(p.map(f32::to_bits));
+        w.push(*reach);
     }
+    let field = LightField::new(vol, luma, &reach, &occludes);
+    w[1] = w.len() as u32;
+    w.extend(field.member.iter().flat_map(|(c, upto)| [*c, upto.to_bits()]));
+    w[2] = w.len() as u32;
+    for c in &field.clusters {
+        w.extend([0, 1, 2].map(|k| (c.mid[k] + vol.min[k] as f32).to_bits()));
+        w.extend([c.luma.to_bits(), c.first, c.count]);
+    }
+    w[3] = w.len() as u32;
     let cells = vol
         .emitters
         .iter()
         .map(|&(pos, _)| [0, 1, 2].map(|k| (pos[k] - vol.min[k]) as u32 / LIGHT_CELL))
         .collect::<Vec<_>>();
     light_grid(&cells, vol.dims.map(|d| d.div_ceil(LIGHT_CELL)), &mut w);
-    w
+    (w, field)
 }
 
 /// Blocks across one cell of the light grid.
@@ -156,6 +166,7 @@ pub struct Renderer {
     pool_buf: wgpu::Buffer,
     horizon_buf: wgpu::Buffer,
     emitter_buf: wgpu::Buffer,
+    lights: Lights,
     atlas_view: wgpu::TextureView,
     tint_view: wgpu::TextureView,
     tex_sampler: wgpu::Sampler,
@@ -250,7 +261,8 @@ impl Renderer {
         let index_buf = storage_buf(device, "brick-index", &vol.index);
         let pool_buf = storage_buf(device, "brick-pool", &vol.pool);
         let horizon_buf = storage_buf(device, "horizon", horizon);
-        let emitters = emitter_words(vol, assets);
+        let (emitters, field) = emitter_words(vol, assets);
+        let lights = Lights::new(device, field, vol.index.len());
         let emitter_buf = storage_buf(device, "emitters", &emitters);
 
         let atlas_view = upload_atlas(gpu, &assets.atlas);
@@ -367,6 +379,7 @@ impl Renderer {
                     pool_buf: &pool_buf,
                     horizon_buf: &horizon_buf,
                     emitter_buf: &emitter_buf,
+                    light_buf: &lights.buffer,
                     atlas_view: &atlas_view,
                     tint_view: &tint_view,
                     tex_sampler: &tex_sampler,
@@ -387,6 +400,7 @@ impl Renderer {
             pool_buf,
             horizon_buf,
             emitter_buf,
+            lights,
             atlas_view,
             tint_view,
             tex_sampler,
@@ -412,7 +426,7 @@ impl Renderer {
         };
 
         let scene = (vol.index.len() + vol.pool.len() + mats.len() + horizon.len()) * 4
-            + (1 + vol.emitters.len() * 8) * 4
+            + (r.emitter_buf.size() + r.lights.buffer.size()) as usize
             + assets.atlas.bytes()
             + (vol.biome_dims[0] * vol.biome_dims[1]) as usize * 4 * TINT_LAYERS as usize;
         r.target_bytes_reported = r.targets_bytes();
@@ -451,6 +465,7 @@ impl Renderer {
             pool_buf: &self.pool_buf,
             horizon_buf: &self.horizon_buf,
             emitter_buf: &self.emitter_buf,
+            light_buf: &self.lights.buffer,
             atlas_view: &self.atlas_view,
             tint_view: &self.tint_view,
             tex_sampler: &self.tex_sampler,
@@ -572,6 +587,18 @@ impl Renderer {
     /// knob, a shader edit, a resize -- has made it unfinished again.
     pub fn stale(&self) -> bool {
         self.stale
+    }
+
+    /// Work out which block lights this view can see, before rendering it.
+    pub fn wait_for_lights(&mut self, gpu: &Gpu, knobs: &GpuKnobs) {
+        self.lights.wait_for(gpu, knobs, self.width as f32 / self.height as f32);
+    }
+
+    /// The same in the background, for a camera that may still be moving.
+    pub fn follow_lights(&mut self, gpu: &Gpu, knobs: &GpuKnobs) {
+        if self.lights.follow(gpu, knobs, self.width as f32 / self.height as f32) {
+            self.invalidate();
+        }
     }
 
     pub fn upload_knobs(&self, gpu: &Gpu, knobs: &GpuKnobs) -> Result<()> {
@@ -700,6 +727,7 @@ struct Shared<'a> {
     pool_buf: &'a wgpu::Buffer,
     horizon_buf: &'a wgpu::Buffer,
     emitter_buf: &'a wgpu::Buffer,
+    light_buf: &'a wgpu::Buffer,
     atlas_view: &'a wgpu::TextureView,
     tint_view: &'a wgpu::TextureView,
     tex_sampler: &'a wgpu::Sampler,
@@ -801,6 +829,7 @@ impl Targets {
                     binding: 13,
                     resource: s.emitter_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry { binding: 14, resource: s.light_buf.as_entire_binding() },
             ],
         });
 
@@ -936,6 +965,7 @@ fn trace_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             buffer_entry(11, ro, None),
             buffer_entry(12, wgpu::BufferBindingType::Storage { read_only: false }, None),
             buffer_entry(13, ro, None),
+            buffer_entry(14, ro, None),
         ],
     })
 }

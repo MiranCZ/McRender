@@ -50,9 +50,13 @@ fn pair(a: u32, b: u32) -> u32 {
 fn pack_face(f: Option<&FaceTex>, atlas: &Atlas) -> [u32; FACE_WORDS] {
     let Some(f) = f else { return [0; FACE_WORDS] };
     let slot = |n: &str| atlas.slot(n).unwrap_or(0) as u32;
-    let (over, over_tinted) = match &f.overlay {
-        Some((n, t)) => (slot(n), *t),
-        None => (0, false),
+    // Nothing that glows wears an overlay, so a glow can ride in its place.
+    let (over, over_tinted, glows) = match &f.overlay {
+        Some((n, t)) => (slot(n), *t, false),
+        None => match atlas.slot(&crate::glow::name_of(&f.sprite)) {
+            Some(g) => (g as u32, false, true),
+            None => (0, false, false),
+        },
     };
     [
         pair(slot(&f.sprite), over),
@@ -62,7 +66,8 @@ fn pack_face(f: Option<&FaceTex>, atlas: &Atlas) -> [u32; FACE_WORDS] {
             | (quant_uv(f.uv[3]) << 18)
             | ((f.uv_rot as u32 & 3) << 24)
             | ((f.tinted as u32) << 26)
-            | ((over_tinted as u32) << 27),
+            | ((over_tinted as u32) << 27)
+            | ((glows as u32) << 28),
     ]
 }
 
@@ -198,9 +203,12 @@ impl GeomTable {
             return None;
         }
         let uv = |shift: u32| ((b >> shift) & 0x3f) as f32 / UV_STEP;
+        let second = (a >> 16) as u16;
+        let glows = (b >> 28) & 1 != 0;
         Some(FaceView {
             base: (a & 0xffff) as u16,
-            overlay: (a >> 16) as u16,
+            overlay: if glows { 0 } else { second },
+            glow: glows.then_some(second),
             uv: [uv(0), uv(6), uv(12), uv(18)],
             uv_rot: ((b >> 24) & 3) as u8,
             tinted: (b >> 26) & 1 != 0,
@@ -234,6 +242,8 @@ impl ElementView {
 pub struct FaceView {
     pub base: u16,
     pub overlay: u16,
+    /// The sprite of the light this face gives off, if only part of it glows.
+    pub glow: Option<u16>,
     /// Sixteenths, in the model's own order -- which runs backwards as often as
     /// forwards.
     pub uv: [f32; 4],

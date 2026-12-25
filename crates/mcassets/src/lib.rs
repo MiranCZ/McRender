@@ -12,6 +12,7 @@ pub mod atlas;
 pub mod biome;
 pub mod jar;
 pub mod geom;
+pub mod glow;
 pub mod material;
 pub mod model;
 pub mod sprite;
@@ -125,7 +126,7 @@ impl Assets {
         // Deterministic slot assignment across runs.
         files.sort();
 
-        let loaded: Vec<(sprite::Sprite, MipStrategy)> = files
+        let mut loaded: Vec<(sprite::Sprite, MipStrategy)> = files
             .par_iter()
             .filter_map(|p| {
                 let name = p.file_stem()?.to_str()?.to_string();
@@ -164,8 +165,11 @@ impl Assets {
 
         stats.sprites = loaded.len();
         stats.animation_strips = loaded.iter().filter(|(s, _)| s.frames > 1).count();
+        let (s, c, t) = sprite::counts(loaded.iter().map(|(s, _)| s.alpha));
+        let glows: Vec<_> =
+            loaded.iter().filter_map(|(s, m)| Some((glow::glow_of(s)?, *m))).collect();
+        loaded.extend(glows);
         let atlas = Atlas::build(&loaded);
-        let (s, c, t) = atlas.counts();
         stats.sprites_solid = s;
         stats.sprites_cutout = c;
         stats.sprites_translucent = t;
@@ -378,11 +382,15 @@ impl Assets {
     /// RGB power of one emitting voxel: the sprite's mean colour, the constant
     /// tint if the material carries one, and the same emission x 3.0 the shader
     /// applies to a directly-seen hit -- so a glowstone face and the light it
-    /// throws are the same radiance seen two ways. Biome tint deliberately not
+    /// throws are the same radiance seen two ways. Where only part of the art
+    /// glows ([`glow`]) the hue is that part's: a berry throws orange light, not
+    /// the green of the vine it hangs on. How much stays with the whole sprite,
+    /// because vanilla's light levels are per block and a lamp drawn small on its
+    /// sprite is no dimmer for it. Biome tint deliberately not
     /// applied: the list is baked once and biomes vary per cell.
     pub fn emitter_power(&self, id: u16) -> [f32; 3] {
         let m = &self.materials[id as usize];
-        let c = self.avg_color[id as usize];
+        let c = self.glow_hue(m, self.avg_color[id as usize]);
         let t = if m.tint_source == material::TINT_CONST {
             let k = m.const_tint;
             [
@@ -395,6 +403,23 @@ impl Assets {
         };
         let e = m.emission as f32 / 255.0 * 3.0;
         [c[0] * t[0] * e, c[1] * t[1] * e, c[2] * t[2] * e]
+    }
+
+    /// `avg` in the hue of the glowing part of a material's faces, just as bright.
+    fn glow_hue(&self, m: &MaterialRecord, avg: [f32; 3]) -> [f32; 3] {
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let mut sum = [0.0; 3];
+        for e in self.geom.elements_of(&m.geom) {
+            for f in (0..6).filter(|d| e.declares(*d)).filter_map(|d| self.geom.face(e.face_base, d)) {
+                let c = slot_mean(&self.atlas, f.glow.unwrap_or(f.base) as u32);
+                (0..3).for_each(|k| sum[k] += c[k]);
+            }
+        }
+        let l = luma(sum);
+        if l < 1e-4 {
+            return avg;
+        }
+        sum.map(|v| v / l * luma(avg))
     }
 
     /// The whole model table as one buffer: fixed-stride material records, then
@@ -474,16 +499,23 @@ fn srgb_to_linear(v: u8) -> f32 {
     }
 }
 
+fn mean_color(atlas: &Atlas, geom: &GeomTable, m: &MaterialRecord) -> [f32; 3] {
+    // The face a map or a light list wants is the one pointing at the sky, then
+    // the south one, then any at all: lichen on a north wall draws just the one.
+    let slot = [1, 3, 0, 2, 4, 5]
+        .into_iter()
+        .flat_map(|d| geom.elements_of(&m.geom).map(move |e| geom.face_slot(e.face_base, d)))
+        .find(|s| *s != 0)
+        .unwrap_or(0);
+    slot_mean(atlas, slot as u32)
+}
+
 /// The last mip is one texel per cell -- an alpha-weighted mean of the whole
 /// sprite, which is the average colour, already computed.
-fn mean_color(atlas: &Atlas, geom: &GeomTable, m: &MaterialRecord) -> [f32; 3] {
+fn slot_mean(atlas: &Atlas, slot: u32) -> [f32; 3] {
     let last = atlas.levels.last().expect("atlas always has mip 0");
     let w = atlas::PAGE >> (atlas::MIPS - 1);
     let cell = atlas::CELL >> (atlas::MIPS - 1);
-    // The face a map or a light list wants is the one pointing at the sky; the
-    // south face stands in for the models that draw no top at all.
-    let up = geom.face_slot(m.geom.face_base, 1);
-    let slot = if up != 0 { up } else { geom.face_slot(m.geom.face_base, 3) } as u32;
     let local = slot % atlas::CELLS_PER_PAGE;
     let (cx, cy) = ((local % atlas::CELLS_PER_ROW) * cell, (local / atlas::CELLS_PER_ROW) * cell);
     let layer = (slot / atlas::CELLS_PER_PAGE) as usize;

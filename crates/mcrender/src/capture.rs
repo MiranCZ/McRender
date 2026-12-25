@@ -52,6 +52,7 @@ pub fn shoot(gpu: &Gpu, renderer: &mut Renderer, shot: &Shot<'_>, out: &Path) ->
     // not cost the render.
     prepare_out(out)?;
     renderer.upload_knobs(gpu, shot.knobs)?;
+    renderer.wait_for_lights(gpu, shot.knobs);
     renderer.upload_post(gpu, shot.post)?;
     renderer.invalidate();
     accumulate(gpu, renderer, shot.samples.max(1))?;
@@ -182,6 +183,7 @@ fn forbidden_on_windows(path: &str) -> Option<char> {
 /// without writing anything.
 pub fn render_rgb(gpu: &Gpu, renderer: &mut Renderer, shot: &Shot<'_>) -> Result<Vec<u8>> {
     renderer.upload_knobs(gpu, shot.knobs)?;
+    renderer.wait_for_lights(gpu, shot.knobs);
     renderer.upload_post(gpu, shot.post)?;
     renderer.invalidate();
     accumulate(gpu, renderer, shot.samples.max(1))?;
@@ -274,6 +276,7 @@ pub fn bench(
     frames: u32,
 ) -> Result<Vec<Timing>> {
     renderer.upload_knobs(gpu, knobs)?;
+    renderer.wait_for_lights(gpu, knobs);
     renderer.upload_post(gpu, post)?;
 
     let period = gpu.queue.get_timestamp_period();

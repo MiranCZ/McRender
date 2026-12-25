@@ -10,6 +10,7 @@
 //! rather than one of forty debug colours.
 
 pub mod brick;
+pub mod lights;
 pub mod cache;
 pub mod horizon;
 pub mod survey;

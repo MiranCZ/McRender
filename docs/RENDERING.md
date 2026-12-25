@@ -28,7 +28,7 @@ A 2048x264x2048 window costs 207 MiB on the GPU plus ~75 MiB of framebuffers at
 1080p. At the default two indirect bounces a full sample of everything, fog
 shafts and block lights included, takes 10-24 ms of trace time at 1080p on the
 three default framings of a 512-block window — 40-80 fps live. The hard cases
-are a view from inside a forest canopy (52 ms) and a lava cave (76 ms). Water is dear for its size: a refracted path costs four traces (camera ray,
+are a view from inside a forest canopy (52 ms) and a lava cave (82 ms). Water is dear for its size: a refracted path costs four traces (camera ray,
 a sun ray at the surface, the underwater leg, a sun ray at the bed), which is
 still cheaper than a forest pixel's six. The horizon ring adds 0.8 ms to a
 framing that is mostly sky and nothing at all to one pointed at the ground. The
@@ -275,10 +275,7 @@ blocks, matching the surface shadow rays; sky rays stop at 192, where the cost
 curve flattens and the cosine weighting has already sent them clear of every
 local ridge — erring long there means erring bright, the direction the analytic
 term errs in anyway. The horizon ring casts no volumetric shadow, as it casts
-none at all. And a cave lit by a five-figure light list converges slower than
-1/√N, the same undersampling a huge list already causes on surfaces: 8 uniform
-candidates cannot find the one lava voxel that matters. Spatial clustering is
-the fix and is not built.
+none at all.
 
 The water carries its own set, equally deliberate. Waves perturb only the
 shading normal — the geometry stays a flat voxel top, so silhouettes and the
@@ -394,10 +391,23 @@ cave-vine berries by state, and more) are in. The bake collects every emissive
 list (world position + RGB power from the sprite's mean colour; the alpha-ridge
 window carries 22k, almost all cave lava), and every diffuse path vertex
 samples it the way it samples the sun: one shadow ray. The emitter is picked by
-one-sample RIS — twelve candidates weighted by `luma * cos / (d² + 0.75)`, one
+one-sample RIS — a few candidates weighted by `luma * cos / (d² + 0.75)`, one
 survivor — and the estimator cancels so that nothing divides by an unbounded
-per-sample quantity; the distance-squared floor and the two constants below are
+per-sample quantity; the distance-squared floor and the constants below are
 the whole no-firefly story.
+
+**What glows.** Vanilla lights a whole block evenly and nothing in the assets says
+which part of it is the lamp, so for a while every texel was: a lantern was a
+white cut-out, iron and all, and a cave vine shone leaves first. The art does say
+it, in colour — flames, glass and berries are by far the brightest things on
+their sprites, and sculk glows in a hue nothing else on it has. `glow.rs` holds
+one rule per family and writes each such sprite a second one with only the light
+it gives off, which the face carries where another would carry an overlay. The
+rest of a lamp keeps a five-hundredth, standing in for its own light on its
+frame, since the list has it as a point inside the block. That is little, but a
+lamp is bright: at 4% the iron was white again. Lava, fire, glowstone and the like have
+no rule and glow all over. The light thrown on the surroundings takes the hue of
+the glowing part and is exactly as bright as before, so presets still hold.
 
 Nearly all of those 22k lights are lava in sealed caves, and for a while every
 bounce in the landscape spent an incoherent ray confirming it could not see one:
@@ -407,17 +417,42 @@ weight (floored at 5%, since a few dozen rays miss narrow openings), and where
 the expected contribution is dim the shadow ray is cast with proportionate odds
 and divided by them. Neither step can bias the image.
 
-What counts as dim is relative: half of what the pixel has averaged so far, and
+What counts as dim is relative: a tenth of what the pixel has averaged so far, and
 0.02 at most. It was a flat 0.02 at first, which cannot be seen on a sunlit hill
 and is most of the picture in a cave, where it cost six times the samples.
 
-The candidates come from two lists. Four are drawn from every light in the
-window and eight from a grid of 16-block cells, each listing the lights in the
-cells around it; a light's weight is divided by how often both lists together
-would have offered it, so the split changes the noise and not the answer. Eight
-draws from seventeen thousand lights had mostly missed the lava next to the
-wall. Together the two changes bring a lava cave to the same error in 10 times
-fewer samples at 64, and 16 times fewer at 256.
+**Which lights.** An ancient city window holds 257,000 lights and one wall is lit
+by a few dozen. Drawing candidates at random, even from the nearby ones, mostly
+finds lights behind rock, and the picture stays grainy at any sample count
+anyone waits for. So `lights.rs` works out which ones each 8-block brick can see:
+it tests the 800 most promising against 16 points of the brick and lists up to
+255, with the share of the points each one reached. Lights that share a brick are
+one entry from more than a brick away.
+
+That would take minutes for a whole window, so it is done for what the camera
+sees, found by tracing a coarse grid of its rays and two bounces on from there: a
+few thousand bricks, about half a second. An export waits for it. The viewer does
+it in the background and starts the accumulation over when it lands.
+
+The shader draws six entries from a long list at odds the bake worked out, and
+two more from every light in the window and from a grid of what is near, in case
+the bake missed something: sixteen points see past few narrow gaps. A light that
+turns out to be on the list is skipped there, so each is counted once and the
+lists change the noise and not the answer. Checked against the same shader with
+the lists off and 32 random candidates, the average brightness is 0.2% apart at
+3,000 samples and closing.
+
+That ancient city at 1080p, against the random draws it replaced:
+
+| | before | with lists |
+|---|---|---|
+| noise at 32 samples | 5.3% | 1.9% |
+| noise at 128 samples | 4.3% | 0.88% |
+| time per sample | 56 ms | 66 ms |
+
+It reaches the same noise in 8 times fewer samples at 32 and 24 times fewer at
+128. A lava cave, whose lights were already mostly found, needs 1.5 times fewer.
+Landscapes are neither slower nor cleaner.
 
 Tracing from the light end instead was tried and rejected; `emitter_vis` says why.
 

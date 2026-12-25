@@ -90,6 +90,15 @@ pub fn classify(rgba: &[u8]) -> Alpha {
     }
 }
 
+/// How many are solid, cut-out and translucent.
+pub fn counts(alphas: impl Iterator<Item = Alpha>) -> (usize, usize, usize) {
+    alphas.fold((0, 0, 0), |(s, c, t), a| match a {
+        Alpha::Solid => (s + 1, c, t),
+        Alpha::Cutout => (s, c + 1, t),
+        Alpha::Translucent => (s, c, t + 1),
+    })
+}
+
 /// Load one sprite, cutting `frame` out of an animation strip.
 ///
 /// A strip is `size x (size * n)` stacked top to bottom. Frame selection is a

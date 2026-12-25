@@ -50,9 +50,13 @@ const EMPTY: u32 = 0x80000000u;
 /// not. One f32 per pixel is cheap enough not to need the risk.
 @group(0) @binding(12) var<storage, read_write> lum_m2: array<f32>;
 /// The light list: every emissive shell voxel, baked to a world position and an
-/// RGB power. Self-describing like `horizon` -- word 0 is the count, then
-/// stride-8 records -- so a window with no emitters is just a count of zero.
+/// RGB power, with the clusters it falls into and a grid of what is near where.
+/// A header first: the count, then where each of the other parts starts. See
+/// `emitter_words` in renderer.rs.
 @group(0) @binding(13) var<storage, read> emitters: array<u32>;
+/// Which of them can be seen from each brick: a word per brick saying where its
+/// list starts, 0 for none, then the lists. See lights.rs.
+@group(0) @binding(14) var<storage, read> light_lists: array<u32>;
 
 /// The only per-frame state. Kept out of `Knobs` so the reset test stays one
 /// equality comparison against the previous frame's knobs.
@@ -66,11 +70,13 @@ var<private> smp_index: u32;
 const DIM_LENS: u32 = 1u;
 const DIM_FOG_GLOW: u32 = 2u;
 const DIM_FOG_SKY_T: u32 = 3u;
+const DIM_FOG_LIGHT: u32 = 5u;
 const DIM_FOG_SKY: u32 = 4u;
 /// One per volumetric sample.
 const DIM_FOG_SUN_T: u32 = 16u;
 const DIM_FOG_SUN: u32 = 32u;
-/// Three per vertex, `depth * 4` apart: the sun, the bounce, the water coin.
+/// Four per vertex, `depth * 4` apart: the sun, the bounce, the water coin, the
+/// block light.
 const DIM_PATH: u32 = 64u;
 /// One per translucent surface passed.
 const DIM_PANE: u32 = 96u;
@@ -242,6 +248,9 @@ struct Face {
     /// ever read.
     base: u32,
     overlay: u32,
+    /// The light the face gives off, where only part of the art glows. Zero for
+    /// one that glows all over, if its material does at all.
+    glow: u32,
     /// The sprite rect, `[u0, v0, u1, v1]` in 0..1. Runs backwards as often as
     /// forwards; a rail's `down` is authored `[0, 16, 16, 0]`.
     rect: vec4<f32>,
@@ -255,7 +264,9 @@ fn face_at(off: u32) -> Face {
     let b = materials[off + 1u];
     var f: Face;
     f.base = a & 0xffffu;
-    f.overlay = a >> 16u;
+    let glows = ((b >> 28u) & 1u) != 0u;
+    f.overlay = select(a >> 16u, 0u, glows);
+    f.glow = select(0u, a >> 16u, glows);
     f.rect = vec4<f32>(
         f32(b & 0x3fu),
         f32((b >> 6u) & 0x3fu),
@@ -982,6 +993,16 @@ fn shade_albedo(h: Hit, world: vec3<f32>, lod: f32) -> vec3<f32> {
     return rgb;
 }
 
+/// The light an emissive hit gives off, before the material's strength: the
+/// berries of a glowing vine and not its leaves. `alb` is what the hit reflects.
+fn shade_glow(h: Hit, world: vec3<f32>, lod: f32, alb: vec3<f32>) -> vec3<f32> {
+    let f = face_at(h.face);
+    if (f.glow == 0u) { return alb; }
+    let rgb = sample_slot(f.glow, h.uv, lod).rgb;
+    if (!f.tinted) { return rgb; }
+    return rgb * biome_tint(mat_tint_source(h.material), h.material, world);
+}
+
 /// Sky along `rd`, with the cloud slab composited over it.
 ///
 /// Clouds are only correct for rays that escape to the sky. The slab sits far
@@ -1334,11 +1355,18 @@ fn shade_horizon(h: HzHit, ro: vec3<f32>, rd: vec3<f32>, ldir: vec3<f32>) -> vec
 // Block lights
 // ---------------------------------------------------------------------------
 
+/// Where the records start, past the header.
+const EM_HEAD: u32 = 4u;
 const EM_STRIDE: u32 = 8u;
-/// Candidates drawn from every light in the window, then from the short list of
-/// lights near the point being lit.
-const EM_FAR: u32 = 4u;
-const EM_NEAR: u32 = 8u;
+/// Marks a list entry that stands for a cluster of lights. Must match lights.rs.
+const EM_CLUSTER: u32 = 0x800000u;
+/// Blocks per step of how far a cluster spreads, likewise, with a fifth to spare:
+/// seen from a brick away, that much more is how far the angle can really swing.
+const EM_SPREAD: f32 = 4.3 * 1.2;
+/// Candidates drawn on top of the brick's own list, for what that list missed:
+/// from every light in the window, then from the ones near the point being lit.
+const EM_FAR: u32 = 1u;
+const EM_NEAR: u32 = 1u;
 const EM_CANDIDATES: u32 = EM_FAR + EM_NEAR;
 
 /// Distance-squared floor, in blocks^2. This is the whole no-firefly story for
@@ -1349,6 +1377,15 @@ const EM_D2_FLOOR: f32 = 0.75;
 /// Least visibility a light is credited with when it is weighed. See
 /// `emitter_open`.
 const EM_OPEN_MIN: f32 = 0.05;
+/// Longest list that is weighed whole, and how many entries are drawn from one
+/// that is longer. Weighing all of a cave's couple of hundred took two thirds
+/// more time per frame and saved a sixth of the noise.
+const EM_WHOLE: u32 = 8u;
+const EM_DRAWS: u32 = 6u;
+/// Least share of the light missing from a brick's list that is taken to reach it.
+/// High enough that a ray is spent on it now and then even where the bake found
+/// nothing, because where the bake was wrong that light is all of the noise.
+const EM_REST_MIN: f32 = 0.2;
 /// Expected contribution, in scene radiance, below which a block light's shadow
 /// ray is only sometimes cast, for a pixel nothing is known about yet. For scale:
 /// a sunlit white surface sits near 3, the sky between 0.1 and 1, and the grade
@@ -1363,7 +1400,8 @@ const EM_OPEN_MIN: f32 = 0.05;
 /// 0.02 is invisible on a sunlit hill and most of the picture in a cave, where
 /// skipping those rays cost six times the samples. See `dim_light`.
 const EM_ROULETTE: f32 = 0.02;
-const EM_DIM_SHARE: f32 = 0.5;
+/// That share.
+const EM_DIM_SHARE: f32 = 0.1;
 
 fn emitter_count() -> u32 {
     return emitters[0];
@@ -1378,12 +1416,12 @@ struct Near {
 }
 
 fn light_cell(p: vec3<f32>) -> vec3<i32> {
-    let size = f32(emitters[1u + emitter_count() * EM_STRIDE]);
+    let size = f32(emitters[emitters[3]]);
     return vec3<i32>(floor((p - vec3<f32>(vol.min)) / size));
 }
 
 fn lights_near(p: vec3<f32>) -> Near {
-    let head = 1u + emitter_count() * EM_STRIDE;
+    let head = emitters[3];
     let dims = vec3<u32>(emitters[head + 1u], emitters[head + 2u], emitters[head + 3u]);
     var out: Near;
     out.first = 0u;
@@ -1419,7 +1457,7 @@ fn draw_rate(near: Near, light: vec3<f32>) -> f32 {
 }
 
 fn emitter_pos(i: u32) -> vec3<f32> {
-    let b = 1u + i * EM_STRIDE;
+    let b = EM_HEAD + i * EM_STRIDE;
     return vec3<f32>(
         bitcast<f32>(emitters[b]),
         bitcast<f32>(emitters[b + 1u]),
@@ -1429,11 +1467,11 @@ fn emitter_pos(i: u32) -> vec3<f32> {
 
 /// Precomputed on the CPU and floored there, so no weight below divides by zero.
 fn emitter_luma(i: u32) -> f32 {
-    return bitcast<f32>(emitters[1u + i * EM_STRIDE + 3u]);
+    return bitcast<f32>(emitters[EM_HEAD + i * EM_STRIDE + 3u]);
 }
 
 fn emitter_power(i: u32) -> vec3<f32> {
-    let b = 1u + i * EM_STRIDE + 4u;
+    let b = EM_HEAD + i * EM_STRIDE + 4u;
     return vec3<f32>(
         bitcast<f32>(emitters[b]),
         bitcast<f32>(emitters[b + 1u]),
@@ -1447,7 +1485,7 @@ fn emitter_power(i: u32) -> vec3<f32> {
 fn emitter_open(i: u32, d2: f32) -> f32 {
     let k = i32(floor(0.5 * log2(max(d2, 1.0)))) - 2;
     if (k < 0) { return 1.0; }
-    let word = emitters[1u + i * EM_STRIDE + 7u];
+    let word = emitters[EM_HEAD + i * EM_STRIDE + 7u];
     let share = f32((word >> (4u * u32(min(k, 7)))) & 15u) / 15.0;
     return max(share, EM_OPEN_MIN);
 }
@@ -1455,9 +1493,9 @@ fn emitter_open(i: u32, d2: f32) -> f32 {
 /// Russian roulette on a block light's shadow ray: the odds of casting it, given
 /// the brightness it is expected to add to the pixel. The caller divides by it,
 /// so skipping costs noise and never energy. `expected` carries the visibility
-/// odds, so wherever rays are being skipped the most a surviving one can add is
-/// EM_ROULETTE / EM_OPEN_MIN; where none are, it is 1 / EM_OPEN_MIN times what
-/// was expected. Both are constants, which is what the no-firefly contract asks.
+/// odds, which are floored, so the most a surviving ray can add is a constant
+/// times what was expected: what the no-firefly contract asks.
+///
 /// The threshold for this pixel: a share of how bright it has turned out so far,
 /// up to EM_ROULETTE. Reading the past is safe because it only moves the odds,
 /// and every ray is weighted by the odds it was cast at.
@@ -1486,17 +1524,215 @@ fn emitter_vis(light: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
     return shadow_vis(trace(p + ldir * 1e-3, ldir, max(dist - 0.6, 0.0), 512u, true, false, true));
 }
 
-/// One-sample RIS over the light list at a diffuse vertex.
+/// One brick's list: the lights that reach it, found by the bake.
+struct Listed {
+    first: u32,
+    count: u32,
+    /// The world position its entries' positions count from.
+    corner: vec3<f32>,
+    /// What share of the light not on the list is thought to reach it.
+    rest: f32,
+}
+
+fn listed_at(p: vec3<f32>) -> Listed {
+    var out: Listed;
+    out.first = 0u;
+    out.count = 0u;
+    out.rest = 1.0;
+    let b = vec3<u32>(vec3<i32>(floor((p - vec3<f32>(vol.min)) / 8.0)));
+    if (any(b >= vol.brick_dims)) { return out; }
+    let start = light_lists[(b.z * vol.brick_dims.y + b.y) * vol.brick_dims.x + b.x];
+    if (start == 0u) { return out; }
+    let head = light_lists[start];
+    out.first = start + 1u;
+    out.count = head & 0xffffffu;
+    out.corner = vec3<f32>(vol.min + vec3<i32>(b * 8u)) - 256.0;
+    out.rest = max(f32(head >> 24u) / 255.0, EM_REST_MIN);
+    return out;
+}
+
+/// Whether a light is on a list. Next to the brick lights are listed by
+/// themselves and farther off as clusters, never both, so one search settles it.
+fn is_listed(l: Listed, light: u32) -> bool {
+    if (l.count == 0u) { return false; }
+    let away = vec3<i32>(floor((emitter_pos(light) - l.corner) / 8.0)) - 32;
+    var id = light;
+    if (any(abs(away) > vec3<i32>(1))) { id = emitters[emitters[1] + light * 2u] | EM_CLUSTER; }
+    var lo = 0u;
+    var hi = l.count;
+    while (lo < hi) {
+        let m = (lo + hi) >> 1u;
+        let v = light_lists[l.first + m * 5u] & 0xffffffu;
+        if (v == id) { return true; }
+        if (v < id) { lo = m + 1u; } else { hi = m; }
+    }
+    return false;
+}
+
+/// Where light is wanted: a surface, facing `axis`, or a point in the haze that
+/// a camera ray crosses along `axis`.
+struct Site {
+    p: vec3<f32>,
+    /// A point in the brick whose list applies.
+    brick: vec3<f32>,
+    axis: vec3<f32>,
+    haze: bool,
+}
+
+/// How much of a light `d` away a site makes use of: distance, and the surface's
+/// cosine or the haze's phase function. `slack` widens the angle, for a cluster
+/// whose lights are not all where its middle is. It has to cover the farthest of
+/// them: a light worth more than its cluster was weighed at is a firefly.
 ///
-/// Candidates come from two lists, every light and the nearby ones; the target
-/// weight w = luma * cos / (d2 + floor) is the unshadowed contribution with the
-/// colour collapsed to a scalar, and `rate` is how many times that light was
-/// expected among the candidates. The estimator f(y)/w(y) * sum(w/rate) then
-/// cancels everything geometric: f/w is albedo * V * (P/luma) / pi, every factor
-/// bounded, and since every light can come off the full list, sum(w/rate) is
-/// bounded by a multiple of N * luma_max / floor -- a constant of the scene, not
-/// of any sample. Nothing divides by a small pdf, which is what keeps block lights
-/// inside the same no-firefly contract the sun sampling has.
+/// The phase belongs in here because it swings by a factor of 500 across the
+/// sphere at g = 0.8. Left out, a light is picked for being close and then
+/// multiplied by whichever phase it happens to sit at.
+fn light_gain(s: Site, d: vec3<f32>, slack: f32) -> f32 {
+    let d2 = dot(d, d) + EM_D2_FLOOR;
+    let c = dot(s.axis, d * inverseSqrt(d2));
+    if (s.haze) { return henyey_greenstein(knobs.fog_g, min(c + slack, 1.0)) / d2; }
+    return clamp(c + slack, 0.0, 1.0) / d2;
+}
+
+/// What the list entry at `e` is expected to give a site.
+fn entry_worth(l: Listed, e: u32, s: Site) -> f32 {
+    let at = light_lists[e + 1u];
+    let d = vec3<f32>(vec3<u32>(at, at >> 10u, at >> 20u) & vec3<u32>(1023u)) * 0.5
+        + l.corner - s.p;
+    let slack = f32(at >> 30u) * EM_SPREAD * inverseSqrt(max(dot(d, d), 1.0));
+    return bitcast<f32>(light_lists[e + 2u]) * light_gain(s, d, slack);
+}
+
+/// The `i`th entry to weigh.
+fn tried(l: Listed, i: u32, few: bool, u: f32) -> u32 {
+    if (!few) { return i; }
+    let x = (f32(i) + u) / f32(EM_DRAWS) * f32(l.count);
+    let slot = min(u32(x), l.count - 1u);
+    let a = light_lists[l.first + slot * 5u + 4u];
+    return select(a & 255u, slot, fract(x) * 16777215.0 < f32(a >> 8u));
+}
+
+fn tried_worth(l: Listed, i: u32, few: bool, u: f32, s: Site) -> f32 {
+    let e = l.first + tried(l, i, few, u) * 5u;
+    let w = entry_worth(l, e, s);
+    if (!few) { return w; }
+    return w / (bitcast<f32>(light_lists[e + 3u]) * f32(EM_DRAWS));
+}
+
+/// The light a shadow ray goes to.
+struct Pick {
+    light: u32,
+    /// The odds it was given of being visible.
+    vis: f32,
+    /// What it stands for: luma * gain * vis over the odds of having picked it.
+    /// 0 is no pick at all.
+    sum: f32,
+}
+
+/// Pick one light for a site, in proportion to what it is expected to give.
+///
+/// Every light is accounted for exactly once: on the brick's list, or by a few
+/// draws from all the others, each weighed by how rarely it comes up. The list's
+/// own draws are made at the odds the bake gave them, which are close to what
+/// they turn out to be worth, so they put little noise in the sum.
+///
+/// The weights are the unshadowed contribution with the colour collapsed to a
+/// scalar, so f/w is bounded and nothing geometric is left in the ratio. A
+/// cluster is listed only where it is at least a brick away, which bounds how far
+/// one of its lights can be from what its middle was taken for. Nothing divides
+/// by a small pdf, which is what keeps block lights inside the same no-firefly
+/// contract the sun sampling has.
+fn pick_light(s: Site, u: vec2<f32>, seed: ptr<function, u32>) -> Pick {
+    var out: Pick;
+    out.light = 0u;
+    out.vis = 1.0;
+    out.sum = 0.0;
+
+    let l = listed_at(s.brick);
+    // A short list is weighed whole. From a long one a few entries are drawn, by
+    // what the bake found them worth to the brick, and those are weighed.
+    let few = l.count > EM_WHOLE;
+    let tries = select(l.count, EM_DRAWS, few);
+    for (var i = 0u; i < tries; i++) {
+        out.sum += tried_worth(l, i, few, u.x, s);
+    }
+    let listed = out.sum;
+
+    // The draws go first, so that what is left of the choice falls on the list the
+    // same way every frame and an even spread of it is an even spread of lights.
+    var stray = 0u;
+    var stray_vis = 1.0;
+    let near = lights_near(s.p);
+    var strays = 0.0;
+    for (var i = 0u; i < EM_CANDIDATES; i++) {
+        let j = draw_light(near, i, rand(seed));
+        let d = emitter_pos(j) - s.p;
+        let vis = emitter_open(j, dot(d, d) + EM_D2_FLOOR) * l.rest;
+        let w = emitter_luma(j) * vis * light_gain(s, d, 0.0) / draw_rate(near, d + s.p);
+        if (w <= 0.0 || is_listed(l, j)) { continue; }
+        strays += w;
+        if (rand(seed) * strays <= w) {
+            stray = j;
+            stray_vis = vis;
+        }
+    }
+    out.sum += strays;
+    if (out.sum <= 0.0) { return out; }
+
+    var left = u.y * out.sum;
+    if (strays > 0.0 && left >= listed) {
+        out.light = stray;
+        out.vis = stray_vis;
+        return out;
+    }
+
+    // A second walk to find it. The last entry with any worth catches what
+    // rounding lets through.
+    var e = l.first;
+    // How far through the entry the choice fell, which is a draw of its own.
+    var within = 0.0;
+    for (var i = 0u; i < tries; i++) {
+        let w = tried_worth(l, i, few, u.x, s);
+        if (w <= 0.0) { continue; }
+        e = l.first + tried(l, i, few, u.x) * 5u;
+        within = min(left / w, 0.99999);
+        if (left < w) { break; }
+        left -= w;
+    }
+    out.light = light_lists[e] & 0xffffffu;
+    out.vis = f32(light_lists[e] >> 24u) / 255.0;
+
+    if ((out.light & EM_CLUSTER) != 0u) {
+        // One light of the cluster in proportion to its brightness, then the
+        // difference between where it is and where the cluster was taken to be.
+        let c = emitters[2] + (out.light ^ EM_CLUSTER) * 6u;
+        var lo = emitters[c + 4u];
+        var hi = lo + emitters[c + 5u] - 1u;
+        while (lo < hi) {
+            let m = (lo + hi) >> 1u;
+            if (bitcast<f32>(emitters[emitters[1] + m * 2u + 1u]) >= within) { hi = m; } else { lo = m + 1u; }
+        }
+        out.light = lo;
+        out.sum *= bitcast<f32>(emitters[c + 3u]) * out.vis
+            * light_gain(s, emitter_pos(lo) - s.p, 0.0) / entry_worth(l, e, s);
+    }
+    return out;
+}
+
+/// The light one pick brings to `p`, with `k` everything the caller multiplies
+/// in and `scale` the brightness of what is still to come after that. The pick
+/// is worth a shadow ray only sometimes where the answer is likely too dim to
+/// see; see `emitter_odds`.
+fn light_from(pick: Pick, p: vec3<f32>, k: vec3<f32>, scale: f32, coin: f32) -> vec3<f32> {
+    if (pick.sum <= 0.0) { return vec3<f32>(0.0); }
+    let expected = k * emitter_power(pick.light) / emitter_luma(pick.light)
+        * pick.sum * knobs.emissive_intensity;
+    let odds = emitter_odds(luminance(expected) * scale);
+    if (coin >= odds) { return vec3<f32>(0.0); }
+    return expected * emitter_vis(emitter_pos(pick.light), p) / (odds * pick.vis);
+}
+
+/// Block light at a diffuse vertex, one shadow ray.
 ///
 /// The voxel stands in as an isotropic emitter of unit projected area at its
 /// centre: power is "emitted radiance x one face", so the shaded term is
@@ -1509,59 +1745,13 @@ fn sample_emitters(
     alb: vec3<f32>,
     org_bias: vec3<f32>,
     scale: f32,
+    u: vec2<f32>,
     seed: ptr<function, u32>,
 ) -> vec3<f32> {
-    let count = emitter_count();
-    if (count == 0u) {
-        return vec3<f32>(0.0);
-    }
-
-    var cum = array<f32, EM_CANDIDATES>();
-    var idx = array<u32, EM_CANDIDATES>();
-    var w_sum = 0.0;
-    let near = lights_near(p);
-    for (var i = 0u; i < EM_CANDIDATES; i++) {
-        let j = draw_light(near, i, rand(seed));
-        let light = emitter_pos(j);
-        let d = light - p;
-        let d2 = dot(d, d) + EM_D2_FLOOR;
-        let cosr = max(dot(n, d * inverseSqrt(d2)), 0.0);
-        w_sum += emitter_luma(j) * cosr / d2 * emitter_open(j, d2) / draw_rate(near, light);
-        cum[i] = w_sum;
-        idx[i] = j;
-    }
-    // Every candidate behind the surface: nothing worth a shadow ray.
-    if (w_sum <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-
-    let u = rand(seed) * w_sum;
-    var pick = idx[EM_CANDIDATES - 1u];
-    for (var i = 0u; i < EM_CANDIDATES; i++) {
-        if (u <= cum[i]) {
-            pick = idx[i];
-            break;
-        }
-    }
-
-    let to = emitter_pos(pick) - p;
-    let dist = length(to);
-    let ldir = to / max(dist, 1e-4);
-    if (dot(n, ldir) <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let ratio = emitter_power(pick) / emitter_luma(pick);
-    // The weight carried the odds of being visible, so this is the brightness to
-    // expect of the pick; dividing those odds back out is what it adds if it is.
-    let expected = alb * ratio
-        * (w_sum / PI)
-        * knobs.emissive_intensity;
-    let odds = emitter_odds(luminance(expected) * scale);
-    if (rand(seed) >= odds) {
-        return vec3<f32>(0.0);
-    }
-    return expected * emitter_vis(emitter_pos(pick), org_bias)
-        / (odds * emitter_open(pick, dist * dist + EM_D2_FLOOR));
+    // A hair inside the surface, so the list is the one of the brick the surface
+    // is in and not of the air in front of it.
+    let pick = pick_light(Site(p, p - n * 0.01, n, false), u, seed);
+    return light_from(pick, org_bias, alb / PI, scale, rand(seed));
 }
 
 // ---------------------------------------------------------------------------
@@ -1584,72 +1774,6 @@ const VOL_SKY_DIST: f32 = 192.0;
 
 /// Frames between two traces of the haze at one pixel, once past the first few.
 const HAZE_EVERY: u32 = 4u;
-
-/// One-sample RIS over the light list at a point in the medium.
-///
-/// The surface estimator with the cosine taken out and the phase function put in
-/// its place: a point in a medium has no normal, and what decides how much of a
-/// light's radiance turns toward the camera is the same Henyey-Greenstein lobe
-/// the sun shafts use. `dot(rd, ldir)` is exactly its cosine -- the photon
-/// arrives along -ldir and leaves along -rd -- so the forward peak is what puts
-/// a halo around a torch and a warm bloom in the air over lava.
-///
-/// The phase belongs in the weight and not only in the estimator, w = luma *
-/// phase / (d2 + floor), because it swings by a factor of 500 across the sphere
-/// at g = 0.8: leaving it out lets the sampler pick a light for being close and
-/// then multiply it by whichever phase it happens to sit at. With it in, f/w is
-/// V * P / luma -- no phase left in the ratio at all -- and the estimator
-/// converges as 1/sqrt(N) instead of dragging a tail. The d2 floor still caps
-/// every weight: the no-firefly contract is the same contract.
-fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32>) -> vec3<f32> {
-    let count = emitter_count();
-    if (count == 0u) {
-        return vec3<f32>(0.0);
-    }
-
-    var cum = array<f32, EM_CANDIDATES>();
-    var idx = array<u32, EM_CANDIDATES>();
-    var w_sum = 0.0;
-    let near = lights_near(p);
-    for (var i = 0u; i < EM_CANDIDATES; i++) {
-        let j = draw_light(near, i, rand(seed));
-        let light = emitter_pos(j);
-        let d = light - p;
-        let d2 = dot(d, d) + EM_D2_FLOOR;
-        let ph = henyey_greenstein(knobs.fog_g, dot(rd, d * inverseSqrt(d2)));
-        w_sum += emitter_luma(j) * ph / d2 * emitter_open(j, d2) / draw_rate(near, light);
-        cum[i] = w_sum;
-        idx[i] = j;
-    }
-    // Luma is floored on the CPU, so nothing but a degenerate list lands here.
-    if (w_sum <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-
-    let u = rand(seed) * w_sum;
-    var pick = idx[EM_CANDIDATES - 1u];
-    for (var i = 0u; i < EM_CANDIDATES; i++) {
-        if (u <= cum[i]) {
-            pick = idx[i];
-            break;
-        }
-    }
-
-    let ratio = emitter_power(pick) / emitter_luma(pick);
-    let expected = ratio
-        * w_sum
-        * knobs.emissive_intensity;
-    // `scale` carries the rest of what the caller will multiply in, so this is
-    // the brightness to expect on screen. The ray is the expensive part, and
-    // where the answer is likely too dim to see it is only sometimes cast.
-    let odds = emitter_odds(luminance(expected) * scale);
-    if (rand(seed) >= odds) {
-        return vec3<f32>(0.0);
-    }
-    let to = emitter_pos(pick) - p;
-    return expected * emitter_vis(emitter_pos(pick), p)
-        / (odds * emitter_open(pick, dot(to, to) + EM_D2_FLOOR));
-}
 
 /// Everything that lights the fog along the camera ray, each half shadowed by
 /// the terrain that stands between the haze and its source.
@@ -1680,7 +1804,7 @@ fn fog_emitters(p: vec3<f32>, rd: vec3<f32>, scale: f32, seed: ptr<function, u32
 /// sun half already has. Ground bounce is not modelled: a point that can only
 /// see rock sees no skylight at all, which is single scattering being honest.
 ///
-/// The block-light half is `fog_emitters`, and underground it is the only term
+/// The block-light half is `fog_glow`, and underground it is the only term
 /// with anything in it: a cave has no sky and no sun, and lava lighting the air
 /// above it is the whole look.
 ///
@@ -1711,7 +1835,8 @@ fn fog_glow(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32, seed: ptr<functio
     // saved a twentieth of what moving it out did.
     let fac = 1.0 - exp(-tau);
     let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, draw2(DIM_FOG_GLOW).x);
-    return knobs.fog_tint * fac * fog_emitters(p, rd, fac * luminance(knobs.fog_tint), seed);
+    let pick = pick_light(Site(p, p, rd, true), draw2(DIM_FOG_LIGHT), seed);
+    return light_from(pick, p, knobs.fog_tint * fac, 1.0, rand(seed));
 }
 
 fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
@@ -1864,7 +1989,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 color = water_mix(color, rd, h.normal);
             }
             if ((flags & FLAG_EMISSIVE) != 0u) {
-                color += albedo * mat_pbr(h.material).w * 3.0;
+                color += shade_glow(h, hit_p, lod, albedo) * mat_pbr(h.material).w * 3.0;
             }
         }
     } else {
@@ -1969,7 +2094,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // coarser per depth -- but a mirror image or a refracted floor is
             // structure, not bounce blur, so those segments hold the mip.
             let mip_bias = max(f32(depth) - select(0.0, 1.0, seg != SEG_DIFFUSE), 0.0);
-            let alb = shade_albedo(cur, p, min(lod_for(path_t) + mip_bias, MAX_LOD));
+            let mip = min(lod_for(path_t) + mip_bias, MAX_LOD);
+            let alb = shade_albedo(cur, p, mip);
             let flags = mat_flags(cur.material);
             // Cross quads arrive with the normal already flipped toward the
             // ray, which is exactly what a double-sided quad needs here.
@@ -2082,7 +2208,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // the filter event, scaled by how much of the texel is
                     // actually there.
                     if ((flags & FLAG_EMISSIVE) != 0u && !nee_prev) {
-                        radiance += gate * thru * c.rgb * (c.a * mat_pbr(cur.material).w * 3.0);
+                        radiance += gate * thru * shade_glow(cur, p, lod_for(path_t), c.rgb)
+                            * (c.a * mat_pbr(cur.material).w * 3.0);
                     }
                     filters += 1u;
                     if (filters > MAX_FILTER_EVENTS) { break; }
@@ -2155,7 +2282,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             radiance += gate * thru * alb * sun_cos * lit * sun_att
                 * knobs.sun_intensity * knobs.sun_color;
             if ((flags & FLAG_EMISSIVE) != 0u && !nee_prev) {
-                radiance += gate * thru * alb * mat_pbr(cur.material).w * 3.0;
+                radiance += gate * thru * shade_glow(cur, p, mip, alb) * mat_pbr(cur.material).w * 3.0;
             }
 
             // Block lights, sampled the way the sun is: one shadow ray per
@@ -2163,7 +2290,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // with the rest of the below-surface scope cut.
             var nee_ran = false;
             if (!underwater && knobs.emissive_intensity > 0.0 && emitter_count() > 0u) {
-                radiance += gate * thru * sample_emitters(p, n, alb, org_bias, luminance(thru), &seed);
+                radiance += gate * thru * sample_emitters(
+                    p, n, alb, org_bias, luminance(thru), draw2(DIM_PATH + depth * 4u + 3u), &seed);
                 nee_ran = true;
             }
 

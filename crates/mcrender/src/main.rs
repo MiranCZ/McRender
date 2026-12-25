@@ -8,6 +8,7 @@ mod import;
 mod job;
 mod knobs;
 mod launcher;
+mod lights;
 mod map;
 mod pregen;
 mod prepare;
