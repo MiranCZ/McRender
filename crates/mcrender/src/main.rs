@@ -284,6 +284,11 @@ enum Cmd {
         /// can soften fine detail, and does less the more samples there are.
         #[arg(long, default_value_t = false)]
         denoise: bool,
+        /// Camera bookmark, from `assets/cams/` or any path, to use instead of
+        /// looking for a view. The window is centred on it unless --center says
+        /// otherwise.
+        #[arg(long)]
+        cam: Option<String>,
         /// Viewpoints scored on the heightmap.
         #[arg(long, default_value_t = 400)]
         candidates: usize,
@@ -617,6 +622,7 @@ fn main() -> Result<()> {
             preset: look_file,
             spp,
             denoise,
+            cam,
             candidates,
             finalists,
             thumbs,
@@ -638,6 +644,10 @@ fn main() -> Result<()> {
             };
             preset.post.denoise |= denoise;
             let sun = sun.as_deref().map(|s| parse_pair::<f32>(s, ",", "--sun")).transpose()?;
+            let cam = match &cam {
+                Some(n) => Some(preset::load_json::<Bookmark>(&resolve(preset::CAMS_DIR, n)?)?),
+                None => None,
+            };
             let mc_version = assets.mc_version.clone();
             let assets = assets.load()?;
             scenic::run(
@@ -652,6 +662,7 @@ fn main() -> Result<()> {
                     spp,
                     preset,
                     sun,
+                    cam,
                     candidates,
                     finalists,
                     shaders,

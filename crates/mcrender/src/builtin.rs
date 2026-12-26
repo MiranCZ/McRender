@@ -38,6 +38,7 @@ pub const LOOKS: &[File] = embed!("assets/looks":
 
 pub const CAMS: &[File] = embed!("assets/cams":
     "alpha-ridge.json",
+    "autumn.json",
     "cam.json",
     "hill.json",
     "island.json",

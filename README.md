@@ -12,7 +12,7 @@ a live viewer with a slider for everything and from the command line.
 ![A spruce forest by a lake in low sun, with a woodland mansion in the haze and a pumpkin patch in front](docs/images/mansion.jpg)
 
 ![A forest of red, orange and yellow poplars above a lake, with green hills and snowy peaks behind](docs/images/autumn.jpg)
-*`scenic --seed 3 --center -1888,2080`*
+*`scenic --seed 3 --cam autumn --extent 3072 --sun 9.4,208.2`*
 
 ![Kelp and seagrass around a sunken stone ruin, seen from under water](docs/images/underwater.jpg)
 

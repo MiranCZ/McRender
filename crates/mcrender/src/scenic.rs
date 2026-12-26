@@ -45,6 +45,8 @@ pub struct Args {
     /// Sun elevation and azimuth from the command line; otherwise the sun is
     /// placed relative to the chosen view.
     pub sun: Option<(f32, f32)>,
+    /// Where to stand, instead of looking for somewhere.
+    pub cam: Option<Bookmark>,
     pub candidates: usize,
     pub finalists: usize,
     pub shaders: Option<String>,
@@ -99,9 +101,10 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     let world = mcpumpkin::World::new(args.seed);
     log(t, &format!("seed {}", args.seed));
 
-    let center = match args.center {
-        Some(c) => c,
-        None => pick_center(&world, &mut rng, args.extent),
+    let center = match (args.center, &args.cam) {
+        (Some(c), _) => c,
+        (None, Some(cam)) => [cam.pos[0], cam.pos[2]].map(|v| (v as i32).div_euclid(16) * 16),
+        (None, None) => pick_center(&world, &mut rng, args.extent),
     };
     log(t, &format!("window {} blocks around {},{}", args.extent, center[0], center[1]));
 
@@ -142,9 +145,20 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     let (w, h) = args.res;
     let aspect = w as f32 / h as f32;
     let vfov = args.preset.settings.fov_deg.to_radians();
-    let views = candidates(&map, water, vfov, aspect, &mut rng, args.candidates, args.finalists);
-    anyhow::ensure!(!views.is_empty(), "no viewpoint in the window could see anything");
-    log(t, &format!("{} finalists from {} viewpoints", views.len(), args.candidates));
+    let views = match &args.cam {
+        Some(b) => vec![View {
+            pos: Vec3::from_array(b.pos),
+            yaw: b.yaw_deg.to_radians(),
+            pitch: b.pitch_deg.to_radians(),
+            score: 0.0,
+        }],
+        None => {
+            let views = candidates(&map, water, vfov, aspect, &mut rng, args.candidates, args.finalists);
+            anyhow::ensure!(!views.is_empty(), "no viewpoint in the window could see anything");
+            log(t, &format!("{} finalists from {} viewpoints", views.len(), args.candidates));
+            views
+        }
+    };
 
     let tw = 320u32;
     let th = ((tw as f32 / aspect).round() as u32).max(1);
@@ -169,6 +183,11 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
 
     let mut image_scores = Vec::with_capacity(views.len());
     for (i, (v, sun)) in views.iter().zip(&suns).enumerate() {
+        if args.cam.is_some() {
+            // Nothing to choose between.
+            image_scores.push(0.0);
+            break;
+        }
         let mut p = args.preset;
         // The choice of view must not depend on how the picture is finished.
         p.post.denoise = false;
@@ -204,7 +223,9 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
         image_rank[i] = r;
     }
     let best = (0..views.len()).min_by_key(|&i| (i + image_rank[i], image_rank[i])).unwrap_or(0);
-    log(t, &format!("chose #{best:02}"));
+    if args.cam.is_none() {
+        log(t, &format!("chose #{best:02}"));
+    }
 
     let v = &views[best];
     let mut p = args.preset;

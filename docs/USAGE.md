@@ -39,6 +39,12 @@ world takes ~5 s and peaks at ~1.2 GB of RAM, and a default 1080p image is done
 in under 20 s. The same scene through `pregen` would be ~262k chunks,
 ~8 minutes and ~3.7 GB on disk, almost all of it for the horizon.
 
+Past `--extent` (1024 blocks) the land is that estimate, smooth and without trees,
+which shows on hills not far behind the edge. A larger extent moves it away, for
+more time and memory: 3072 takes about a minute. It also changes which view is
+chosen. To keep one, put its camera in a file and pass that as `--cam`; `read`
+prints the camera and the sun of a finished PNG.
+
 Choosing the view runs in three stages, each more expensive per candidate and
 each judging fewer of them. First, 48 random windows within 16 km are compared
 on the height estimate alone, rewarding relief, some high ground and a little
