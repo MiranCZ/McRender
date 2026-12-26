@@ -9,11 +9,12 @@ shadows, bounced light, real reflections and fog that the sun shines through.
 It can make up a world of its own or open one of your saves, and it works both as
 a live viewer with a slider for everything and from the command line.
 
-![Red, orange and yellow poplars on a misty lake shore, with green hills and snowy peaks behind](docs/images/autumn.jpg)
+![A spruce forest by a lake in low sun, with a woodland mansion in the haze and a pumpkin patch in front](docs/images/mansion.jpg)
+
+![A forest of red, orange and yellow poplars above a lake, with green hills and snowy peaks behind](docs/images/autumn.jpg)
 *`scenic --seed 3 --center -1888,2080`*
 
-![Banded rock spires above a blue river in orange badlands, against a low sun](docs/images/badlands.jpg)
-*`scenic --seed 8675309`*
+![Kelp and seagrass around a sunken stone ruin, seen from under water](docs/images/underwater.jpg)
 
 ## Quick start
 
