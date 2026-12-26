@@ -177,6 +177,9 @@ pub struct Renderer {
     lights: Lights,
     /// Where the camera is under water.
     pools: mcbake::water::Pools,
+    /// What distant ridges shade, and the sun that was last worked out for.
+    far_sun: Option<mcbake::horizon::FarSun>,
+    far_sun_for: Option<(glam::Vec3, f32)>,
     atlas_view: wgpu::TextureView,
     tint_view: wgpu::TextureView,
     tex_sampler: wgpu::Sampler,
@@ -279,7 +282,12 @@ impl Renderer {
         let pool_buf = storage_buf(device, "brick-pool", &vol.pool);
         let mut ring = horizon.to_vec();
         let open = mcbake::water::openness(vol, &assets.bodies(), &assets.occluders(), &mut ring);
-        let horizon_buf = storage_buf(device, "horizon", &ring);
+        let far_sun = mcbake::horizon::FarSun::new(&mut ring, vol.min, vol.dims);
+        let horizon_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("horizon"),
+            contents: bytemuck::cast_slice(&ring),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
         let (emitters, field) = emitter_words(vol, assets);
         let pools = mcbake::water::Pools::new(vol, &assets.bodies());
         let lights = Lights::new(device, field, vol.index.len());
@@ -425,6 +433,8 @@ impl Renderer {
             emitter_buf,
             lights,
             pools,
+            far_sun,
+            far_sun_for: None,
             atlas_view,
             tint_view,
             tex_sampler,
@@ -633,8 +643,14 @@ impl Renderer {
         }
     }
 
-    pub fn upload_knobs(&self, gpu: &Gpu, knobs: &GpuKnobs) -> Result<()> {
+    pub fn upload_knobs(&mut self, gpu: &Gpu, knobs: &GpuKnobs) -> Result<()> {
         let mut knobs = *knobs;
+        let sun = (knobs.sun_dir, knobs.sun_cos_radius);
+        if let Some(far) = self.far_sun.as_ref().filter(|_| self.far_sun_for != Some(sun)) {
+            let table = far.table(sun.0.to_array(), sun.1.clamp(-1.0, 1.0).acos());
+            gpu.queue.write_buffer(&self.horizon_buf, far.offset as u64 * 4, bytemuck::cast_slice(&table));
+            self.far_sun_for = Some(sun);
+        }
         knobs.cam_water = self.pools.surface_over(knobs.cam_pos.to_array()).unwrap_or(crate::knobs::DRY);
         let mut bytes = UniformBuffer::new(Vec::<u8>::new());
         bytes.write(&knobs)?;

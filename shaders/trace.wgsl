@@ -1751,6 +1751,30 @@ fn march_horizon(ro: vec3<f32>, rd: vec3<f32>, t_min: f32, t_max: f32) -> HzHit 
     return out;
 }
 
+/// Word index of what `horizon::FarSun` left in the header.
+const HZ_FAR_SUN: u32 = 28u;
+
+/// How much of the sun distant terrain leaves to a point in the window. A shadow
+/// ray does not look past the window, and does not need to: see `FarSun`.
+fn far_sun(p: vec3<f32>) -> f32 {
+    let at = horizon[HZ_FAR_SUN];
+    if (at == 0u || knobs.horizon_enabled == 0u) { return 1.0; }
+    let size = vec2<i32>(vec2<u32>(horizon[HZ_FAR_SUN + 1u] & 0xffffu, horizon[HZ_FAR_SUN + 1u] >> 16u));
+    let g = (p.xz - vec2<f32>(vol.min.xz)) / bitcast<f32>(horizon[HZ_FAR_SUN + 2u]);
+    if (any(g < vec2<f32>(0.0)) || any(g > vec2<f32>(size))) { return 1.0; }
+    let c = vec2<i32>(floor(g - 0.5));
+    let f = g - 0.5 - vec2<f32>(c);
+    var v = vec2<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let o = vec2<i32>(i & 1, i >> 1u);
+        let q = clamp(c + o, vec2<i32>(0), size - 1);
+        let k = at + u32(q.y * size.x + q.x) * 2u;
+        let w = select(1.0 - f, f, o == vec2<i32>(1));
+        v += w.x * w.y * vec2<f32>(bitcast<f32>(horizon[k]), bitcast<f32>(horizon[k + 1u]));
+    }
+    return smoothstep(v.x - v.y, v.x + v.y, p.y);
+}
+
 /// Direct sun plus the analytic sky, and the ring's own shadow.
 ///
 /// This is the `gi_bounces == 0` shade rather than a path-traced one: the ring
@@ -2318,7 +2342,7 @@ fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
             let u = (f32(i) + draw2(DIM_FOG_SUN_T + i).x) / f32(n);
             let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, u);
             let ldir = sample_sun(knobs, draw2(DIM_FOG_SUN + i));
-            lit += shadow_vis(trace(p, ldir, VOL_SHADOW_DIST, 512u, true, false, true));
+            lit += shadow_vis(trace(p, ldir, VOL_SHADOW_DIST, 512u, true, false, true)) * far_sun(p);
         }
         lit /= f32(n);
     }
@@ -2425,26 +2449,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var hz: HzHit;
     hz.hit = false;
     hz.steps = 0u;
-    var hz_shade = vec3<f32>(0.0);
-    if (h.material == 0u && !h.exhausted && !wet && knobs.horizon_enabled != 0u && knobs.debug_mode != 8u) {
-        hz = march_horizon(ro, rd, 0.0, HZ_OPEN_SKY);
-        h.steps += hz.steps;
-        if (hz.hit) {
-            let hzl = sample_sun(knobs, sun_u);
-            hz_shade = shade_horizon(hz, ro, rd, hzl, draw2(DIM_RIPPLE));
-            albedo = hz.albedo;
-            seen_n = hz.normal;
-            seen_t = hz.t;
-            seen_c = hz.albedo;
-            shadow_term = select(0.0, 1.0, dot(hz.normal, hzl) > 0.0);
-        }
-    }
+    // The way out of the window of a path that found nothing in it, what it would
+    // see of the sky, and what is left of it. The ring is asked once, below, for
+    // camera rays and mirrored ones alike.
+    var away = false;
+    var away_org = ro;
+    var away_dir = rd;
+    var away_sky = vec3<f32>(0.0);
+    var away_thru = vec3<f32>(1.0);
+    var away_depth = 0u;
 
     if (knobs.gi_bounces == 0u && knobs.debug_mode != 8u) {
         // Direct light plus the unoccluded analytic ambient: the fast preview,
         // and the A/B reference for what the path below adds.
         if (h.material == 0u) {
-            color = select(sky_with_clouds(rd, uv), hz_shade, hz.hit);
+            away = true;
+            away_sky = sky_with_clouds(rd, uv);
         } else {
             let hit_p = ro + rd * h.t;
             albedo = shade_albedo(h, hit_p, lod);
@@ -2458,7 +2478,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // leaf; everything else keeps the front bias it always had.
             let side = select(1.0, -1.0, thin && ndl < 0.0);
             let sh = trace(hit_p + h.normal * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, false, true);
-            let lit = shadow_vis(sh);
+            let lit = shadow_vis(sh) * far_sun(hit_p);
             shadow_term = luminance(lit);
 
             let sun_cos = max(ndl, 0.0)
@@ -2482,6 +2502,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (wet) {
             let tint = max(biome_tint(TINT_WATER, 0u, ro), vec3<f32>(0.02));
             let tr = pow(tint, vec3<f32>(h.t / knobs.water_clarity));
+            away_thru = tr;
             color = color * tr + (vec3<f32>(1.0) - tr) * water_glow(tint, knobs.sun_dir, vec3<f32>(1.0))
                 * pow(tint, vec3<f32>((knobs.cam_water - ro.y) / knobs.water_clarity));
         }
@@ -2531,7 +2552,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             var lit = vec3<f32>(0.0);
             if (l.y > 0.0) {
                 let up = vec3<f32>(ro.x, body.top + 1.0 / 128.0, ro.z);
-                lit = shadow_vis(trace(up, l, 512.0, 512u, true, true, true));
+                lit = shadow_vis(trace(up, l, 512.0, 512u, true, true, true)) * far_sun(up);
             }
             body.glow = water_glow(body.tint, l, lit)
                 * pow(body.tint, vec3<f32>((body.top - ro.y) / knobs.water_clarity));
@@ -2627,24 +2648,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         body.glow, body.tint, water_fetch(org.xz), 1.0 / max(-dir.y, 0.1));
                 } else if (!cur.exhausted) {
                     // Running out of steps is absorption, not sky.
-                    if (depth == 0u) {
-                        // The ring stands in for the sky only on the camera ray;
-                        // bounce and mirror segments below still escape to the
-                        // dome, so distant terrain neither lights the scene nor
-                        // appears in water.
-                        radiance += gate * select(sky_with_clouds(dir, uv), hz_shade, hz.hit);
-                    } else if (lobe == LOBE_SHARP) {
-                        // A mirror is the one place the disc must come from the
-                        // ray itself: a delta lobe gives sun sampling nothing
-                        // to hit, so nothing was counted yet. This is the
-                        // glitter path, and a flat pane resolves it exactly.
-                        radiance += gate * thru * (sky_dome(knobs, dir) + sun_disc(knobs, dir));
-                    } else if (lobe == LOBE_ROUGH) {
-                        // The same term off a lobe that moves between the
-                        // samples of one pixel. Widened so the estimator can
-                        // find it; the irradiance is identical.
-                        radiance += gate * thru
-                            * (sky_dome(knobs, dir) + disc_share * sun_disc_soft(knobs, dir));
+                    if (lobe != LOBE_SAMPLED) {
+                        // Left for the ring to answer first.
+                        away = true;
+                        away_org = org;
+                        away_dir = dir;
+                        away_thru = gate * thru;
+                        away_depth = depth;
+                        if (depth == 0u) {
+                            away_sky = sky_with_clouds(dir, uv);
+                        } else if (lobe == LOBE_SHARP) {
+                            // A mirror is the one place the disc must come from
+                            // the ray itself: a delta lobe gives sun sampling
+                            // nothing to hit, so nothing was counted yet. This
+                            // is the glitter path, and a flat pane resolves it
+                            // exactly.
+                            away_sky = sky_dome(knobs, dir) + sun_disc(knobs, dir);
+                        } else {
+                            // The same term off a lobe that moves between the
+                            // samples of one pixel. Widened so the estimator can
+                            // find it; the irradiance is identical.
+                            away_sky = sky_dome(knobs, dir) + disc_share * sun_disc_soft(knobs, dir);
+                        }
                     } else {
                         // The dome excludes the disc: the sun was already added
                         // by the sampling at each vertex, and the disc here
@@ -2722,7 +2747,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         // shadow ray there would find out nothing.
                         if (luminance(glint) > 1e-3) {
                             let sh = trace(org_bias + l * 1e-3, l, 512.0, 512u, true, false, true);
-                            radiance += glint * shadow_vis(sh);
+                            radiance += glint * shadow_vis(sh) * far_sun(p);
                         }
                     }
                 }
@@ -2735,7 +2760,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let ndl = dot(n, ldir);
                     if (ndl > 0.0) {
                         let sh = trace(org_bias + ldir * 1e-3, ldir, 512.0, 512u, true, false, true);
-                        lit = shadow_vis(sh);
+                        lit = shadow_vis(sh) * far_sun(p);
                     }
                     if (depth == 0u) { shadow_term = luminance(lit); }
                     let direct = alb * max(ndl, 0.0) * lit * knobs.sun_intensity * knobs.sun_color;
@@ -2779,7 +2804,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (ldir.y > 0.0) {
                     // One ray serves the body's sun term and the debug capture.
                     let sh = trace(org_bias + ldir * 1e-3, ldir, 512.0, 512u, true, true, true);
-                    lit_s = shadow_vis(sh);
+                    lit_s = shadow_vis(sh) * far_sun(p);
                 }
                 if (depth == 0u) { shadow_term = luminance(lit_s); }
                 // Clamped away from zero so the transmittance pow is finite;
@@ -2883,7 +2908,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // there on costs half as much again as the whole of the rest,
                 // to move shadows under water by less than their depth.
                 lit = shadow_vis(trace(
-                    p + n * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, underwater, true));
+                    p + n * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, underwater, true)) * far_sun(p);
                 if (deep) {
                     // The beam is as much wider in the water as it is steeper,
                     // and what it hits level gets what it would have without.
@@ -2974,6 +2999,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             depth += 1u;
         }
         color = radiance;
+    }
+
+    if (away) {
+        // The ring answers only what the voxels could not: a ray that left the
+        // window without hitting anything. An exhausted ray is excluded -- it
+        // ran out of steps inside dense geometry, so the world did not end there
+        // and crediting it with distant terrain would put a mountain inside a
+        // canopy.
+        var far: HzHit;
+        far.hit = false;
+        if (!h.exhausted && knobs.horizon_enabled != 0u && knobs.debug_mode != 8u) {
+            far = march_horizon(away_org, away_dir, 0.0, HZ_OPEN_SKY);
+        }
+        var seen = away_sky;
+        if (far.hit) {
+            let hzl = sample_sun(knobs, sun_u);
+            seen = shade_horizon(far, away_org, away_dir, hzl, draw2(DIM_RIPPLE + away_depth));
+            if (away_depth > 0u) {
+                // The haze in front of the camera is put over everything below;
+                // that in front of a reflection belongs in it.
+                let clear = exp(-fog_optical_depth(knobs, away_org, away_dir, far.t));
+                seen = mix(fog_inscatter(knobs, away_dir), seen, clear);
+            }
+        }
+        color += away_thru * seen;
+        if (h.material == 0u && away_depth == 0u && !wet) {
+            hz = far;
+            h.steps += far.steps;
+            if (far.hit) {
+                albedo = far.albedo;
+                seen_n = far.normal;
+                seen_t = far.t;
+                seen_c = far.albedo;
+                shadow_term = select(0.0, 1.0, dot(far.normal, sample_sun(knobs, sun_u)) > 0.0);
+            }
+        }
     }
 
     // Aerial perspective over the primary segment only. Bounce segments are

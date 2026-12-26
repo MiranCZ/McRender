@@ -284,8 +284,8 @@ because surface direct lighting is not either. Sun visibility rays reach 512
 blocks, matching the surface shadow rays; sky rays stop at 192, where the cost
 curve flattens and the cosine weighting has already sent them clear of every
 local ridge — erring long there means erring bright, the direction the analytic
-term errs in anyway. The horizon ring casts no volumetric shadow, as it casts
-none at all.
+term errs in anyway. The horizon ring takes the sun off haze in
+the window, but not the sky.
 
 How big the waves are depends on the water. Wind raises waves in proportion to
 how far it has blown over water, so the bake measures that distance, the fetch,
@@ -566,10 +566,19 @@ ignores the render-distance knob, which now bounds voxel detail rather than how
 far you can see.
 
 What it gives up is everything a height cannot express, none of which is visible
-at these distances: overhangs, caves, anything under the surface. The ring is
-consulted by camera rays only, so distant terrain neither lights the scene nor
-appears in water reflections, and a far ridge does not shadow the foreground. It
-is flat-shaded rather than path-traced, so its ambient is unoccluded and reads a
+at these distances: overhangs, caves, anything under the surface. It is seen by
+the camera and in mirrors, so a lake shows the hills behind it wherever the
+window ends, with the haze in front of them mixed in. Rays off a rough surface
+still escape to the sky, so it lights nothing.
+
+A far ridge does shade the window. No ray looks for it: all of the ring lies to
+one side of the window, so for one position of the sun its shadow over any point
+is a single height, dark below and lit above. Those heights are worked out on the
+CPU when the sun moves, at most 128 of them along a side, and every sun ray,
+the ones for haze and water included, looks its own up. The soft edge is as wide
+as the disc makes it at that distance.
+
+The ring is flat-shaded rather than path-traced, so its ambient is unoccluded and reads a
 little brighter and flatter than the window it abuts. Its colour is resolved at
 bake time, so the biome tint knobs do not reach it. A ray that skims a canopy for
 kilometres can exhaust the march budget and fall back to sky, which the fog then

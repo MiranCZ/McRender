@@ -19,8 +19,13 @@ through. Limits that are deliberate are in [RENDERING.md](RENDERING.md).
       draws caustics on it, and the camera can go under. Views full of shallow
       water take about a fifth longer. Still missing are sun shafts under
       water.
-- [ ] **Distant terrain in reflections.** Land past the detailed window does not
-      show in water, and casts no shadow on the land near the camera.
+- [x] **Distant terrain in reflections.** Land past the detailed window shows in
+      water and glass, and a far ridge shades the land near the camera. Views with water take
+      about a tenth longer.
+
+All five together, against the version before them: a dry ridge takes about 15%
+longer per sample, a tower over a lake 23%, and a shore that is mostly shallow
+water 43%.
 
 Found on the way:
 

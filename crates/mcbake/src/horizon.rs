@@ -322,6 +322,98 @@ impl HorizonField {
     }
 }
 
+/// Header words that say where a [`FarSun`] table is: its offset, its size along
+/// x and z in the halves of a word, and the blocks per entry.
+const FAR_SUN: usize = 8 + MAX_LEVELS + 4;
+
+/// The shadow the ring throws on the window.
+///
+/// All of the ring stands to one side of the window, so along the sun's bearing
+/// its shadow over any point is a single height: what is below is dark, what is
+/// above is lit. One table of those heights per position of the sun answers every
+/// shadow ray that leaves the window, without a ray.
+pub struct FarSun {
+    heights: Vec<f32>,
+    min: [f32; 2],
+    dims: usize,
+    cell: f32,
+    max_y: f32,
+    /// The window's corner and floor, and how the table lies over it.
+    window: [f32; 3],
+    size: [usize; 2],
+    step: f32,
+    /// Where in the ring's words it goes.
+    pub offset: usize,
+}
+
+impl FarSun {
+    /// Entries along the longer side of the window. What casts these shadows is
+    /// far off, and so are their edges soft.
+    const SIDE: f32 = 128.0;
+
+    /// Makes room for the table at the end of the packed `ring`, or returns
+    /// `None` if there is no ring.
+    pub fn new(ring: &mut Vec<u32>, min: [i32; 3], dims: [u32; 3]) -> Option<Self> {
+        if ring[2] == 0 {
+            return None;
+        }
+        let n = ring[2] as usize;
+        let heights = (0..n * n).map(|i| f32::from_bits(ring[HEADER_WORDS + i * 2])).collect();
+        let step = (dims[0].max(dims[2]) as f32 / Self::SIDE).max(ring[3] as f32);
+        let size = [dims[0], dims[2]].map(|d| (d as f32 / step).ceil() as usize);
+        let offset = ring.len();
+        ring[FAR_SUN] = offset as u32;
+        ring[FAR_SUN + 1] = (size[0] | size[1] << 16) as u32;
+        ring[FAR_SUN + 2] = step.to_bits();
+        let floor = min[1] as f32 - 16.0;
+        ring.extend(std::iter::repeat_n([floor.to_bits(), 1f32.to_bits()], size[0] * size[1]).flatten());
+        Some(Self {
+            heights,
+            min: [ring[0] as i32 as f32, ring[1] as i32 as f32],
+            dims: n,
+            cell: ring[3] as f32,
+            max_y: f32::from_bits(ring[5]),
+            window: [min[0] as f32, floor, min[2] as f32],
+            size,
+            step,
+            offset,
+        })
+    }
+
+    /// For a sun towards `sun` with a disc `radius` radians across the half: the
+    /// height of the shadow at every entry, and half the height its edge takes.
+    pub fn table(&self, sun: [f32; 3], radius: f32) -> Vec<[f32; 2]> {
+        let flat = sun[0].hypot(sun[2]);
+        let [x0, floor, z0] = self.window;
+        // A sun straight up casts nothing this far, and one that is down no light.
+        if sun[1] <= 0.0 || flat < 1e-3 {
+            return vec![[floor, 1.0]; self.size[0] * self.size[1]];
+        }
+        let (dir, rise) = ([sun[0] / flat, sun[2] / flat], sun[1] / flat);
+        (0..self.size[0] * self.size[1])
+            .into_par_iter()
+            .map(|i| {
+                let at = [x0 + ((i % self.size[0]) as f32 + 0.5) * self.step, z0 + ((i / self.size[0]) as f32 + 0.5) * self.step];
+                let (mut high, mut far) = (floor, 0.0f32);
+                let mut s = self.cell * 0.5;
+                // Until even the tallest thing there is would shade nothing new.
+                while self.max_y - s * rise > high {
+                    let c = [0, 1].map(|k| (at[k] + dir[k] * s - self.min[k]) / self.cell);
+                    if c.iter().any(|c| *c < 0.0 || *c >= self.dims as f32) {
+                        break;
+                    }
+                    let h = self.heights[c[1] as usize * self.dims + c[0] as usize] - s * rise;
+                    if h > high {
+                        (high, far) = (h, s);
+                    }
+                    s += self.cell;
+                }
+                [high, (far * radius * (1.0 + rise * rise)).max(0.5)]
+            })
+            .collect()
+    }
+}
+
 /// Survey `extent_blocks` of world around `center_xz` into `cell`-block columns.
 ///
 /// `extent_blocks` is rounded up so the grid is a power of two, and the origin is
@@ -779,5 +871,36 @@ mod tests {
         std::fs::write(&path, [0u8; 12]).unwrap();
         assert!(load_cached(&path).is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_far_ridge_shades_the_window_up_to_the_sun_line() {
+        // A 128 block ring, flat at 10 with a wall 60 high along its east side.
+        let n = 32;
+        let heights = (0..n * n).map(|i| if i % n >= 28 { 60.0 } else { 10.0 }).collect();
+        let mut ring = field(n as u32, 4, heights);
+        ring.punch([16, 16], 32);
+        let mut words = ring.to_words();
+        let bare = words.len();
+        // The window is the 32 blocks in the south-west corner, floor at 0.
+        let far = FarSun::new(&mut words, [0, 0, 0], [32, 64, 32]).expect("there is a ring");
+        assert_eq!(far.offset, bare);
+        assert_eq!(words.len(), bare + 8 * 8 * 2);
+
+        // The sun due east, rising one block in two.
+        let sun = [2.0, 1.0, 0.0].map(|v: f32| v / 5f32.sqrt());
+        let t = far.table(sun, 0.005);
+        // The wall begins at x = 112, so over x = 2 it shades up to 60 - 110 / 2.
+        assert!((t[0][0] - 5.0).abs() <= 2.0, "{:?}", t[0]);
+        assert!(t[7][0] > t[0][0] + 10.0, "nearer the wall the shadow is higher");
+        // From the west there is nothing but the flat, which is below the window's
+        // own ground at any distance worth the name.
+        let west = far.table([-sun[0], sun[1], 0.0], 0.005);
+        assert!(west.iter().all(|v| v[0] <= 10.0));
+        // Nor does a sun that is down, or straight up, shade anything.
+        for s in [[1.0, -0.1, 0.0], [0.0, 1.0, 0.0]] {
+            assert!(far.table(s, 0.005).iter().all(|v| v[0] == -16.0));
+        }
+        assert!(FarSun::new(&mut HorizonField::empty_words(), [0; 3], [32; 3]).is_none());
     }
 }
