@@ -388,7 +388,12 @@ fn sample_slot(slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
     let texels = max(1.0, CELL / exp2(ceil(max(lod, 0.0))));
     let pad = 0.5 / texels;
     let f = clamp(fract(uv), vec2<f32>(pad), vec2<f32>(1.0 - pad));
-    return textureSampleLevel(atlas, samp, (cell + f) / CELLS_PER_ROW, layer, lod);
+    // The atlas holds nothing above one, so this changes nothing it can return.
+    // But on NVIDIA (620.85, RTX 4060), once in some hundred million reads and
+    // only in a frame that follows a bloom pass, what comes back is thousands: a
+    // path that carries it leaves a glowing dot no number of samples averages
+    // out. Every coordinate was in range when it did.
+    return min(textureSampleLevel(atlas, samp, (cell + f) / CELLS_PER_ROW, layer, lod), vec4<f32>(1.0));
 }
 
 fn rotate_uv(uv: vec2<f32>, quarters: u32) -> vec2<f32> {
