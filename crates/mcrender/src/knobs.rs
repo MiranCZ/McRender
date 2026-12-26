@@ -90,6 +90,8 @@ pub struct GpuPost {
     pub agx_power: f32,
     pub agx_saturation: f32,
     pub debug_mode: u32,
+    /// Read by the renderer, which runs the passes or does not.
+    pub denoise: u32,
 }
 
 /// Per-frame volatiles, pushed as immediate data rather than written into the
@@ -253,6 +255,9 @@ pub struct PostSettings {
     pub agx_slope: f32,
     pub agx_power: f32,
     pub agx_saturation: f32,
+    /// Smooth out the noise that is left. Not a knob of the look so much as of
+    /// how long one is willing to wait for it.
+    pub denoise: bool,
 }
 
 /// A named look: everything needed to reproduce an image except where the camera
@@ -327,6 +332,7 @@ impl Default for PostSettings {
             agx_slope: 1.0,
             agx_power: 1.0,
             agx_saturation: 1.0,
+            denoise: false,
         }
     }
 }
@@ -524,6 +530,8 @@ impl PostSettings {
             agx_power: self.agx_power,
             agx_saturation: self.agx_saturation,
             debug_mode,
+            // The debug views are not light, except for the one that is.
+            denoise: u32::from(self.denoise && matches!(debug_mode, 0 | 8)),
         }
     }
 }
@@ -543,6 +551,15 @@ pub const DEBUG_MODES: [&str; 9] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denoising_is_asked_for_and_leaves_the_debug_views_alone() {
+        assert_eq!(PostSettings::default().to_gpu(0).denoise, 0);
+        let on = PostSettings { denoise: true, ..PostSettings::default() };
+        assert_eq!(on.to_gpu(0).denoise, 1);
+        // Normals, depth and the like are not light, and must be shown as they are.
+        assert_eq!(on.to_gpu(1).denoise, 0);
+    }
 
     #[test]
     fn a_wider_sun_dims_its_disc_by_exactly_the_solid_angle_it_gained() {

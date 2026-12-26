@@ -1,6 +1,7 @@
 use crate::{
     bloom::{self, Bloom},
     convergence::{self, Meter},
+    denoise::{self, Denoiser},
     gpu::Gpu,
     knobs::{GpuFrame, GpuKnobs, GpuPost},
     lights::Lights,
@@ -126,6 +127,7 @@ pub struct Pipelines {
     pub clouds: wgpu::ComputePipeline,
     pub trace: wgpu::ComputePipeline,
     pub bloom: bloom::Pipelines,
+    pub denoise: denoise::Pipelines,
     pub post: wgpu::ComputePipeline,
     pub blit: wgpu::RenderPipeline,
     pub converge: convergence::Pipelines,
@@ -135,13 +137,17 @@ pub struct Pipelines {
 struct Targets {
     /// Held for its lifetime; everything downstream works from the view.
     _hdr: wgpu::Texture,
-    _hdr_view: wgpu::TextureView,
+    hdr_view: wgpu::TextureView,
     post: wgpu::Texture,
     _post_view: wgpu::TextureView,
     _cloud: wgpu::Texture,
     _cloud_view: wgpu::TextureView,
-    _accum: wgpu::Buffer,
-    _lum_m2: wgpu::Buffer,
+    accum: wgpu::Buffer,
+    lum_m2: wgpu::Buffer,
+    guides: wgpu::Buffer,
+    haze: wgpu::Buffer,
+    /// Its textures are a third more memory, so it is made when first asked for.
+    denoiser: Option<Denoiser>,
     bloom: Bloom,
     trace_bg: wgpu::BindGroup,
     cloud_bg: wgpu::BindGroup,
@@ -178,11 +184,13 @@ pub struct Renderer {
     post_bgl: wgpu::BindGroupLayout,
     blit_bgl: wgpu::BindGroupLayout,
     bloom_bgl: wgpu::BindGroupLayout,
+    denoise_bgl: wgpu::BindGroupLayout,
     converge_bgl: wgpu::BindGroupLayout,
 
     trace_layout: wgpu::PipelineLayout,
     cloud_layout: wgpu::PipelineLayout,
     bloom_layout: wgpu::PipelineLayout,
+    denoise_layout: wgpu::PipelineLayout,
     post_layout: wgpu::PipelineLayout,
     blit_layout: wgpu::PipelineLayout,
     converge_layout: wgpu::PipelineLayout,
@@ -192,6 +200,10 @@ pub struct Renderer {
     /// Set when the accumulation buffer's contents can no longer be trusted --
     /// after a resize, the memory behind it is new and uninitialised.
     stale: bool,
+    /// Whether to denoise before grading, and whether the image being graded has
+    /// been.
+    denoise: bool,
+    denoised: bool,
 
     pub vram_bytes: usize,
     /// The framebuffer share of `vram_bytes`, so a resize can swap it out.
@@ -326,6 +338,7 @@ impl Renderer {
         let post_bgl = post_bind_group_layout(device);
         let blit_bgl = blit_bind_group_layout(device);
         let bloom_bgl = bloom::bind_group_layout(device);
+        let denoise_bgl = denoise::bind_group_layout(device);
         let converge_bgl = convergence::bind_group_layout(device);
         let meter = Meter::new(device);
 
@@ -341,6 +354,7 @@ impl Renderer {
         let trace_layout = layout("trace-layout", &[Some(&trace_bgl)], immediate_size);
         let cloud_layout = layout("cloud-layout", &[Some(&cloud_bgl)], immediate_size);
         let bloom_layout = layout("bloom-layout", &[Some(&bloom_bgl)], 0);
+        let denoise_layout = layout("denoise-layout", &[Some(&denoise_bgl)], 4);
         let post_layout = layout("post-layout", &[Some(&post_bgl)], 0);
         let blit_layout = layout("blit-layout", &[Some(&blit_bgl)], 0);
         let converge_layout = layout("converge-layout", &[Some(&converge_bgl)], 0);
@@ -352,6 +366,7 @@ impl Renderer {
                 trace: &trace_layout,
                 clouds: &cloud_layout,
                 bloom: &bloom_layout,
+                denoise: &denoise_layout,
                 post: &post_layout,
                 blit: &blit_layout,
                 converge: &converge_layout,
@@ -414,15 +429,19 @@ impl Renderer {
             post_bgl,
             blit_bgl,
             bloom_bgl,
+            denoise_bgl,
             converge_bgl,
             trace_layout,
             cloud_layout,
             bloom_layout,
+            denoise_layout,
             post_layout,
             blit_layout,
             converge_layout,
             samples: 0,
             stale: true,
+            denoise: false,
+            denoised: false,
             vram_bytes: 0,
             target_bytes_reported: 0,
             pipelines,
@@ -456,8 +475,11 @@ impl Renderer {
         let px = self.width as usize * self.height as usize;
         let cloud = (self.width / CLOUD_DIV).max(1) as usize * (self.height / CLOUD_DIV).max(1) as usize;
         // hdr + post at rgba16float, accum at rgba32float, the convergence
-        // meter's one f32 per pixel, plus the bloom chains.
-        px * 8 * 2 + px * 16 + px * 4 + cloud * 8 + self.targets.bloom.bytes()
+        // meter's one f32 per pixel and the denoiser's guides, plus what the
+        // denoiser and the bloom chains pass through.
+        px * 8 * 2 + px * 16 + px * 4 + px * 2 * denoise::GUIDE_BYTES as usize + cloud * 8
+            + self.targets.denoiser.as_ref().map_or(0, Denoiser::bytes)
+            + self.targets.bloom.bytes()
     }
 
     fn shared(&self) -> Shared<'_> {
@@ -510,6 +532,7 @@ impl Renderer {
             trace: &self.trace_layout,
             clouds: &self.cloud_layout,
             bloom: &self.bloom_layout,
+            denoise: &self.denoise_layout,
             post: &self.post_layout,
             blit: &self.blit_layout,
             converge: &self.converge_layout,
@@ -613,7 +636,27 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn upload_post(&self, gpu: &Gpu, post: &GpuPost) -> Result<()> {
+    fn make_denoiser(&mut self, device: &wgpu::Device) {
+        if !self.denoise || self.targets.denoiser.is_some() {
+            return;
+        }
+        let t = &self.targets;
+        let inputs = denoise::Inputs {
+            knobs: &self.knob_buf,
+            accum: &t.accum,
+            lum_m2: &t.lum_m2,
+            guides: &t.guides,
+            haze: &t.haze,
+        };
+        self.targets.denoiser =
+            Some(Denoiser::new(device, &self.denoise_bgl, &inputs, &t.hdr_view, self.width, self.height));
+        self.vram_bytes = self.vram_bytes - self.target_bytes_reported + self.targets_bytes();
+        self.target_bytes_reported = self.targets_bytes();
+    }
+
+    pub fn upload_post(&mut self, gpu: &Gpu, post: &GpuPost) -> Result<()> {
+        self.denoise = post.denoise != 0;
+        self.make_denoiser(&gpu.device);
         let mut bytes = UniformBuffer::new(Vec::<u8>::new());
         bytes.write(post)?;
         gpu.queue.write_buffer(&self.post_buf, 0, &bytes.into_inner());
@@ -642,6 +685,7 @@ impl Renderer {
     ) -> u32 {
         let reset = self.stale;
         self.stale = false;
+        self.denoised = false;
         self.samples = if reset { 1 } else { self.samples.saturating_add(1) };
         let frame = GpuFrame {
             index: self.samples - 1,
@@ -673,10 +717,18 @@ impl Renderer {
         self.samples
     }
 
-    /// Bloom and post alone: everything downstream of the accumulated radiance.
+    /// Denoiser, bloom and post alone: everything downstream of the accumulated radiance.
     /// Separate from [`Self::frame_passes`] so a render that has stopped can
     /// still answer an exposure slider without taking another sample.
-    pub fn regrade_passes(&self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn regrade_passes(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if let Some(denoiser) = &self.targets.denoiser {
+            if self.denoise && !self.denoised {
+                denoiser.record(encoder, &self.pipelines.denoise);
+            } else if self.denoised && !self.denoise {
+                denoiser.undo(encoder, &self.pipelines.denoise);
+            }
+        }
+        self.denoised = self.denoise;
         self.targets.bloom.record(encoder, &self.pipelines.bloom);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("post"),
@@ -793,6 +845,15 @@ impl Targets {
             mapped_at_creation: false,
         });
 
+        let [guides, haze] = ["guides", "haze"].map(|label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: width as u64 * height as u64 * denoise::GUIDE_BYTES,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        });
+
         let bloom = Bloom::new(device, bgl.bloom, &hdr_view, s.linear, s.post_buf, width, height);
 
         let trace_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -835,6 +896,8 @@ impl Targets {
                     resource: s.emitter_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry { binding: 14, resource: s.light_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 15, resource: guides.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 16, resource: haze.as_entire_binding() },
             ],
         });
 
@@ -893,13 +956,16 @@ impl Targets {
 
         Self {
             _hdr: hdr,
-            _hdr_view: hdr_view,
+            hdr_view,
             post,
             _post_view: post_view,
             _cloud: cloud,
             _cloud_view: cloud_view,
-            _accum: accum,
-            _lum_m2: lum_m2,
+            accum,
+            lum_m2,
+            guides,
+            haze,
+            denoiser: None,
             bloom,
             trace_bg,
             cloud_bg,
@@ -971,6 +1037,8 @@ fn trace_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             buffer_entry(12, wgpu::BufferBindingType::Storage { read_only: false }, None),
             buffer_entry(13, ro, None),
             buffer_entry(14, ro, None),
+            buffer_entry(15, wgpu::BufferBindingType::Storage { read_only: false }, None),
+            buffer_entry(16, wgpu::BufferBindingType::Storage { read_only: false }, None),
         ],
     })
 }
@@ -1135,6 +1203,7 @@ struct Layouts<'a> {
     trace: &'a wgpu::PipelineLayout,
     clouds: &'a wgpu::PipelineLayout,
     bloom: &'a wgpu::PipelineLayout,
+    denoise: &'a wgpu::PipelineLayout,
     post: &'a wgpu::PipelineLayout,
     blit: &'a wgpu::PipelineLayout,
     converge: &'a wgpu::PipelineLayout,
@@ -1149,6 +1218,7 @@ fn build_pipelines(
     let trace_mod = module_to_shader(device, shaders.compose("trace.wgsl")?);
     let cloud_mod = module_to_shader(device, shaders.compose("clouds.wgsl")?);
     let bloom_mod = module_to_shader(device, shaders.compose("bloom.wgsl")?);
+    let denoise_mod = module_to_shader(device, shaders.compose("denoise.wgsl")?);
     let post_mod = module_to_shader(device, shaders.compose("post.wgsl")?);
     let blit_mod = module_to_shader(device, shaders.compose("blit.wgsl")?);
     let converge_mod = module_to_shader(device, shaders.compose("converge.wgsl")?);
@@ -1170,6 +1240,12 @@ fn build_pipelines(
         down_first: compute("bloom-down-first", layouts.bloom, &bloom_mod, "down_first"),
         down: compute("bloom-down", layouts.bloom, &bloom_mod, "down"),
         up: compute("bloom-up", layouts.bloom, &bloom_mod, "up"),
+    };
+    let denoise = denoise::Pipelines {
+        prepare: compute("denoise-prepare", layouts.denoise, &denoise_mod, "prepare"),
+        smooth: compute("denoise-smooth", layouts.denoise, &denoise_mod, "smooth_out"),
+        finish: compute("denoise-finish", layouts.denoise, &denoise_mod, "finish"),
+        restore: compute("denoise-restore", layouts.denoise, &denoise_mod, "restore"),
     };
     let post = compute("post", layouts.post, &post_mod, "main");
     let converge = convergence::Pipelines {
@@ -1199,7 +1275,7 @@ fn build_pipelines(
         cache: None,
     });
 
-    Ok(Pipelines { clouds, trace, bloom, post, blit, converge })
+    Ok(Pipelines { clouds, trace, bloom, denoise, post, blit, converge })
 }
 
 #[cfg(test)]

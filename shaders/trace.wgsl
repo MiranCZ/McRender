@@ -66,6 +66,13 @@ const EMPTY: u32 = 0x80000000u;
 /// list starts, 0 for none, then the lists. See lights.rs.
 @group(0) @binding(14) var<storage, read> light_lists: array<u32>;
 
+/// What the camera ray met, averaged over the first samples, for the denoiser to
+/// tell one surface from the next by. See `pack_guide`.
+@group(0) @binding(15) var<storage, read_write> guides: array<vec4<u32>>;
+/// The part of `accum` that is haze in front of the surface, which the denoiser
+/// treats apart, and in a what `lum_m2` is for the whole.
+@group(0) @binding(16) var<storage, read_write> haze_accum: array<vec4<f32>>;
+
 /// The only per-frame state. Kept out of `Knobs` so the reset test stays one
 /// equality comparison against the previous frame's knobs.
 var<immediate> frame: Frame;
@@ -2186,6 +2193,27 @@ fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
         + fog_ambient(knobs, rd) * open) * (1.0 - exp(-tau));
 }
 
+/// Samples the guides are averaged over. They settle long before the light does,
+/// and half floats would stop taking notice of more.
+const GUIDE_SAMPLES: u32 = 64u;
+
+/// Fold one sample into a pixel's guides: the colour the light is multiplied by,
+/// one over the distance, and the normal, all half floats.
+fn pack_guide(pixel: u32, albedo: vec3<f32>, near: f32, n: vec3<f32>) {
+    let k = select(frame.index, 0u, frame.reset != 0u);
+    if (k >= GUIDE_SAMPLES) { return; }
+    var a = vec4<f32>(albedo, near);
+    var b = vec4<f32>(n, 0.0);
+    if (k > 0u) {
+        let g = guides[pixel];
+        let share = 1.0 / f32(k + 1u);
+        a = mix(vec4<f32>(unpack2x16float(g.x), unpack2x16float(g.y)), a, share);
+        b = mix(vec4<f32>(unpack2x16float(g.z), unpack2x16float(g.w)), b, share);
+    }
+    guides[pixel] = vec4<u32>(
+        pack2x16float(a.xy), pack2x16float(a.zw), pack2x16float(b.xy), pack2x16float(b.zw));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(out_tex);
@@ -2243,6 +2271,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var color = vec3<f32>(0.0);
     var shadow_term = 1.0;
     var albedo = vec3<f32>(0.0);
+    // The surface the denoiser is told about: what a window shows, not the window.
+    var seen_n = h.normal;
+    var seen_t = h.t;
+    var seen_c = vec3<f32>(1.0);
+    var haze = vec3<f32>(0.0);
 
     // The ring answers only what the voxels could not: a primary ray that left
     // the window without hitting anything. An exhausted ray is excluded -- it
@@ -2259,6 +2292,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hzl = sample_sun(knobs, sun_u);
             hz_shade = shade_horizon(hz, ro, rd, hzl, draw2(DIM_RIPPLE));
             albedo = hz.albedo;
+            seen_n = hz.normal;
+            seen_t = hz.t;
+            seen_c = hz.albedo;
             shadow_term = select(0.0, 1.0, dot(hz.normal, hzl) > 0.0);
         }
     }
@@ -2272,6 +2308,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let hit_p = ro + rd * h.t;
             albedo = shade_albedo(h, hit_p, lod);
             let flags = mat_flags(h.material);
+            if ((flags & FLAG_WATER) == 0u) { seen_c = albedo; }
 
             let ldir = sample_sun(knobs, sun_u);
             let thin = (flags & FLAG_THIN) != 0u && knobs.leaf_transmission > 0.0;
@@ -2417,7 +2454,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // An eighth of the finest model feature: detaches the secondary ray
             // from its own surface without detaching it from anything real.
             let org_bias = p + n * (1.0 / 128.0);
-            if (depth == 0u) { albedo = alb; }
+            if (depth == 0u) {
+                albedo = alb;
+                seen_n = n;
+                seen_t = path_t;
+                // Water shows what it mirrors and what is under it, neither of
+                // which is a multiple of its own colour.
+                seen_c = select(alb, vec3<f32>(1.0), (flags & FLAG_WATER) != 0u);
+            }
 
             var su = sun_u;
             if (depth > 0u) {
@@ -2686,6 +2730,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let tau = fog_optical_depth(knobs, ro, rd, fog_t);
         let tr = exp(-tau);
         color = color * tr;
+        let behind = color;
         // With the traced estimator off, both halves stay analytic and
         // unshadowed: exact, free, noiseless, and wrong in exactly one way --
         // haze that terrain cannot darken. That is the cheap preview path. Below
@@ -2717,7 +2762,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 color += fog_haze(ro, rd, span, tau) * weight;
             }
         }
+        haze = color - behind;
     }
+
+    let sky = h.material == 0u && !hz.hit;
+    pack_guide(pixel, seen_c, select(1.0 / max(seen_t, 1e-2), 0.0, sky), seen_n);
 
     switch knobs.debug_mode {
         case 1u: { color = h.normal * 0.5 + 0.5; }
@@ -2772,6 +2821,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         m2 = lum_m2[pixel] + (x - mean_old) * (x - mean_new);
     }
     lum_m2[pixel] = m2;
+    var hz_sum = vec4<f32>(haze, 0.0);
+    if (frame.reset == 0u) {
+        let old = haze_accum[pixel];
+        let x = luminance(haze);
+        hz_sum = vec4<f32>(old.rgb + haze, 0.0);
+        hz_sum.a = old.a + (x - luminance(old.rgb) / prev.a) * (x - luminance(hz_sum.rgb) / sum.a);
+    }
+    haze_accum[pixel] = hz_sum;
 
     textureStore(out_tex, vec2<i32>(gid.xy), vec4<f32>(sum.rgb / max(sum.a, 1.0), 1.0));
 }

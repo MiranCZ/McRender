@@ -94,6 +94,7 @@ struct Post {
     agx_power: f32,
     agx_saturation: f32,
     debug_mode: u32,
+    denoise: u32,
 }
 
 /// The only per-frame volatiles, kept out of `Knobs` so accumulation can reset on

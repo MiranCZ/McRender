@@ -84,6 +84,7 @@ trace   one full light path per pixel: jittered     -> accumulated radiance
         bounce; at water and glass, a Fresnel-
         weighted coin picks mirror or transmission
         and the path carries on
+denoise optional: 5 widening edge-aware passes      -> over the mean radiance
 bloom   6-level 13-tap down / 3x3 tent up chain     -> thresholdless glow
 post    exposure, bloom mix, vignette, AgX          -> display-linear
 blit    passthrough; the sRGB swapchain encodes

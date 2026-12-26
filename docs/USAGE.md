@@ -405,6 +405,13 @@ like, a few hundred is a finished still. `--sun` overrides the preset rather tha
 the reverse, because a sun sweep is the archetypal batch and it must not need the
 preset rewritten per frame.
 
+`--denoise` smooths out the noise that is left, so far fewer samples look
+finished: a dark cave at 16 is closer to the truth than at 64 without. It is off
+unless asked for, because it can soften fine detail and darken dim corners
+slightly. It hands over to the plain image as samples pile up, half and half at
+300, so a long render loses nothing to it.
+The viewer has the same switch under *Post*, and a saved look remembers it.
+
 `--stats` adds the same convergence figure the viewer's render mode stops on, so
 a sample count can be chosen from a measurement rather than a habit:
 

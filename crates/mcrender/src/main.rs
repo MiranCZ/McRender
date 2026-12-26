@@ -1,5 +1,6 @@
 mod app;
 mod bloom;
+mod denoise;
 mod builtin;
 mod capture;
 mod camera;
@@ -226,6 +227,10 @@ enum Cmd {
         /// with this; 1 is what one interactive frame looks like.
         #[arg(long, default_value_t = 128)]
         spp: u32,
+        /// Smooth out the noise that is left. Cleaner from far fewer samples; it
+        /// can soften fine detail, and does less the more samples there are.
+        #[arg(long, default_value_t = false)]
+        denoise: bool,
         /// Print how converged the frame is: the same estimate the viewer's
         /// render mode stops on. Two of these at different `--spp` say whether
         /// the noise is falling the way the estimator assumes.
@@ -275,6 +280,10 @@ enum Cmd {
         preset: Option<String>,
         #[arg(long, default_value_t = 256)]
         spp: u32,
+        /// Smooth out the noise that is left. Cleaner from far fewer samples; it
+        /// can soften fine detail, and does less the more samples there are.
+        #[arg(long, default_value_t = false)]
+        denoise: bool,
         /// Viewpoints scored on the heightmap.
         #[arg(long, default_value_t = 400)]
         candidates: usize,
@@ -607,6 +616,7 @@ fn main() -> Result<()> {
             sun,
             preset: look_file,
             spp,
+            denoise,
             candidates,
             finalists,
             thumbs,
@@ -622,10 +632,11 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
-            let preset = match &look_file {
+            let mut preset = match &look_file {
                 Some(n) => preset::load_preset(&resolve(preset::LOOKS_DIR, n)?)?,
                 None => Preset::default(),
             };
+            preset.post.denoise |= denoise;
             let sun = sun.as_deref().map(|s| parse_pair::<f32>(s, ",", "--sun")).transpose()?;
             let mc_version = assets.mc_version.clone();
             let assets = assets.load()?;
@@ -871,6 +882,7 @@ fn main() -> Result<()> {
             preset: look_file,
             cam: cam_file,
             spp,
+            denoise,
             stats,
             assets,
         } => {
@@ -893,6 +905,7 @@ fn main() -> Result<()> {
                 p.settings.sun_azimuth_deg = az;
             }
             p.settings.debug_mode = debug;
+            p.post.denoise |= denoise;
 
             let mc_version = assets.mc_version.clone();
             let cache = std::path::PathBuf::from(&assets.asset_cache);

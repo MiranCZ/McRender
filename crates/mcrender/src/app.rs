@@ -1284,6 +1284,10 @@ impl State {
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.small("free to move: these re-grade without losing samples");
+                            ui.checkbox(&mut p.denoise, "denoise").on_hover_text(
+                                "Smooths out the noise that is left. It can soften fine detail, \
+                                 and does less the more samples there are.",
+                            );
                             ui.add(egui::Slider::new(&mut p.exposure_ev, -8.0..=8.0).text("exposure EV"));
                             ui.add(
                                 egui::Slider::new(&mut p.bloom_intensity, 0.0..=0.4).text("bloom"),

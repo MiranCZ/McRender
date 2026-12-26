@@ -163,7 +163,11 @@ impl ShaderSet {
         // include immediate data -- so `var<immediate>` is rejected here long
         // before wgpu, which does have the feature enabled, ever sees the module.
         let mut composer = Composer::default()
-            .with_capabilities(wgpu::naga::valid::Capabilities::IMMEDIATES);
+            .with_capabilities(
+                // The second is for packing half floats, which every WebGPU device can.
+                wgpu::naga::valid::Capabilities::IMMEDIATES
+                    | wgpu::naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+            );
 
         let files = self.files()?;
 

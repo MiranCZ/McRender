@@ -170,6 +170,8 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     let mut image_scores = Vec::with_capacity(views.len());
     for (i, (v, sun)) in views.iter().zip(&suns).enumerate() {
         let mut p = args.preset;
+        // The choice of view must not depend on how the picture is finished.
+        p.post.denoise = false;
         (p.settings.sun_elevation_deg, p.settings.sun_azimuth_deg) = *sun;
         let cam = v.camera();
         let rgb = capture::render_rgb(

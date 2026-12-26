@@ -19,6 +19,7 @@ pub const SHADERS: &[File] = embed!("shaders":
     "clouds.wgsl",
     "common.wgsl",
     "converge.wgsl",
+    "denoise.wgsl",
     "post.wgsl",
     "sky.wgsl",
     "tonemap.wgsl",

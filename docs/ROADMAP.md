@@ -12,8 +12,9 @@ through. Limits that are deliberate are in [RENDERING.md](RENDERING.md).
       26.4 gave them models. Still missing is what a save keeps beside the
       block: banner patterns, writing on signs, players' own heads and pot
       sherds.
-- [ ] **Denoiser.** Nothing smooths out the noise that is left, which costs the
-      most samples in caves. It can smear fine texture, so it is to be a switch.
+- [x] **Denoiser.** `--denoise`, or the switch under *Post*. Off by default,
+      since it can soften fine detail. Having it there costs every render about
+      2%, for the depth, colour and haze it is guided by.
 - [ ] **Light under water.** Sea pickles and magma do not light the bed, light
       does not bounce below the surface, there are no caustics, and the camera
       cannot go under.
