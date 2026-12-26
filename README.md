@@ -83,8 +83,8 @@ The image keeps improving for as long as you hold still.
   work; nobody has checked.
 - Built for Minecraft 26.4.1. Worlds from 26.2 open too. Blocks it does not know
   are left out, and it tells you which.
-- Landscapes only: no mobs, players or items. Blocks the game draws in code, such
-  as chests and banners, appear as simple stand-ins.
+- Landscapes only: no mobs, players or items. Banners have no patterns, signs no
+  writing, and every player head is Steve's.
 - It is an exterior renderer. Caves work, but a camera inside solid rock does not.
 
 ## Documentation

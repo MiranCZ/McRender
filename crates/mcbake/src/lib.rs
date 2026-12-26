@@ -78,6 +78,27 @@ impl VoxelGrid {
         self.data.len() * 2
     }
 
+    /// Draw what the blocks at `from` show in the ones around them, where there
+    /// is room: a banner is two blocks tall and takes up one. What is outside
+    /// the window is left out.
+    pub fn spill(&mut self, mut from: Vec<[u32; 3]>, assets: &Assets) {
+        // Two can want the same cell, and which one has it may not depend on
+        // which chunk was read first.
+        from.sort_unstable();
+        for at in from {
+            for &(by, part) in assets.spills(self.get(at[0], at[1], at[2])) {
+                let to: [u32; 3] = std::array::from_fn(|i| at[i].wrapping_add_signed(by[i]));
+                if (0..3).any(|i| to[i] >= self.dims[i]) {
+                    continue;
+                }
+                let i = Self::index(self.dims, to[0], to[1], to[2]);
+                if let Some(m) = assets.with_spill(self.data[i], part) {
+                    self.data[i] = m;
+                }
+            }
+        }
+    }
+
     pub fn non_air(&self) -> usize {
         self.data.par_iter().filter(|&&v| v != 0).count()
     }
@@ -391,6 +412,8 @@ pub fn bake_window_with(
     // raw base pointer rather than by locking or by per-chunk allocation.
     let base = data.as_mut_ptr() as usize;
 
+    let reaching: Mutex<Vec<[u32; 3]>> = Mutex::default();
+
     let counting = opts.census.then(Census::default);
     let census = counting.as_ref();
 
@@ -491,6 +514,7 @@ pub fn bake_window_with(
                     flags
                 });
                 let mut lost = 0usize;
+                let spills = palette.iter().any(|&m| !assets.spills(m).is_empty());
 
                 for (i, &p) in bs.indices().iter().enumerate() {
                     let mat = palette[p as usize];
@@ -524,6 +548,11 @@ pub fn bake_window_with(
                     // above keeps `off` inside the allocation.
                     unsafe {
                         *(base as *mut u16).add(off) = mat;
+                    }
+                    if spills && !assets.spills(mat).is_empty() {
+                        if let Ok(mut r) = reaching.lock() {
+                            r.push([wx as u32, wy as u32, wz as u32]);
+                        }
                     }
                 }
                 // Flushed per section rather than per voxel: one atomic add
@@ -576,7 +605,8 @@ pub fn bake_window_with(
 
     let (unknown_voxels, unknown_names) = counting.map(Census::finish).unwrap_or_default();
 
-    let grid = VoxelGrid { min, dims, data, biomes, biome_dims };
+    let mut grid = VoxelGrid { min, dims, data, biomes, biome_dims };
+    grid.spill(reaching.into_inner().unwrap_or_default(), assets);
     opts.at(Phase::Scanning);
     let non_air = grid.non_air();
     let region_hash = hash_regions(&wanted, opts);

@@ -6,8 +6,12 @@ through. Limits that are deliberate are in [RENDERING.md](RENDERING.md).
 - [x] **Real water and lava shapes.** Streams slope and thin out as in the
       game, and still water sits a little below its shore. Views full of water
       take about a fifth longer for it, others about 3%.
-- [ ] **Chests, beds, signs, banners, heads.** The game draws these with code
-      rather than models, so here they are cubes or stand-ins.
+- [x] **Chests, banners, heads.** The blocks the game draws with code rather
+      than models have their real shapes: also shulker boxes, decorated pots,
+      conduits and copper golem statues. Beds and signs already did, because
+      26.4 gave them models. Still missing is what a save keeps beside the
+      block: banner patterns, writing on signs, players' own heads and pot
+      sherds.
 - [ ] **Denoiser.** Nothing smooths out the noise that is left, which costs the
       most samples in caves. It can smear fine texture, so it is to be a switch.
 - [ ] **Light under water.** Sea pickles and magma do not light the bed, light
@@ -15,3 +19,8 @@ through. Limits that are deliberate are in [RENDERING.md](RENDERING.md).
       cannot go under.
 - [ ] **Distant terrain in reflections.** Land past the detailed window does not
       show in water, and casts no shadow on the land near the camera.
+
+Found on the way:
+
+- [ ] **White specks around glass in the sun.** At low sample counts, light that
+      reaches the ground by way of a pane leaves single bright pixels.

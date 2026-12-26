@@ -147,6 +147,15 @@ coral fans by nearly half a block — with the one bounded consequence that such
 piece is found when the ray reaches the block that owns it, so a grazing ray can
 take a nearer surface in a neighbour first.
 
+Chests, banners, heads, shulker boxes, decorated pots, conduits and copper golem
+statues have no elements in their model files, because the game draws them with
+code. Their boxes are written down in `mcassets/src/entity.rs`, in the game's own
+numbers, and come out as elements like any other. A banner is nearly two blocks
+tall and a dragon's head longer than one, and for those a grazing ray is not good
+enough: the bake puts the rest of the shape into the neighbouring cells, where
+there is air or water, and each cell draws only its own part. What a save keeps
+beside the block is not read, so banners are plain and player heads are Steve's.
+
 Two things vanilla does with textures come along with it. A rotated variant
 carries its texture round with the model unless the blockstate sets `uvlock`
 (143 of them do: every stair, wall, fence and button, and the mushroom blocks),

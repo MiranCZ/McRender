@@ -424,22 +424,25 @@ fn sheet_grid(
             put(&mut data, x, 1, z, plinth);
         }
     }
+    let mut stands = Vec::new();
     for (i, name) in names.iter().enumerate() {
         let (cx, cz) = (i as u32 % cols, i as u32 / cols);
         let m = assets.material_for(name, &std::collections::HashMap::new());
         put(&mut data, 1 + cx * pitch, 2, 1 + cz * pitch, m);
+        stands.push([1 + cx * pitch, 2, 1 + cz * pitch]);
     }
 
     let biome_dims = [dims[0].div_ceil(mcbake::BIOME_CELL), dims[2].div_ceil(mcbake::BIOME_CELL)];
     // Plains, so grass and foliage tints read as the colours everyone knows.
     let plains = assets.biomes.id("plains").unwrap_or(0);
-    let grid = mcbake::VoxelGrid {
+    let mut grid = mcbake::VoxelGrid {
         min: [0, 0, 0],
         dims,
         data,
         biomes: vec![plains; (biome_dims[0] * biome_dims[1]) as usize],
         biome_dims,
     };
+    grid.spill(stands, assets);
     (grid, names)
 }
 

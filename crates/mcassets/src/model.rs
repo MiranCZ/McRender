@@ -511,19 +511,22 @@ fn blockstate_mat(turn: Turn) -> [[f32; 3]; 3] {
     m
 }
 
-fn mat_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+/// Row major.
+pub(crate) type Mat3 = [[f32; 3]; 3];
+
+pub(crate) fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
     std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
 }
 
-fn mat_t(a: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+pub(crate) fn mat_t(a: &Mat3) -> Mat3 {
     std::array::from_fn(|r| std::array::from_fn(|c| a[c][r]))
 }
 
-fn mat_apply(a: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+pub(crate) fn mat_apply(a: &Mat3, v: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|r| (0..3).map(|k| a[r][k] * v[k]).sum())
 }
 
-fn axis_mat(axis: usize, deg: f32) -> [[f32; 3]; 3] {
+pub(crate) fn axis_mat(axis: usize, deg: f32) -> Mat3 {
     let (s, c) = deg.to_radians().sin_cos();
     match axis {
         0 => [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]],
@@ -651,8 +654,36 @@ const FACE_FRAME: [([f32; 3], [f32; 3]); 6] = [
     ([0.0, 0.0, -1.0], [0.0, -1.0, 0.0]),
 ];
 
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(crate) fn normal(dir: usize) -> [f32; 3] {
+    NORMALS[dir].map(|v| v as f32)
+}
+
+/// Where on a face of the unit cube a point is, as the shader's `face_st` has it.
+#[cfg(test)]
+pub(crate) fn face_st(p: [f32; 3], dir: usize) -> [f32; 2] {
+    let d = p.map(|v| v - 0.5);
+    let (s, t) = FACE_FRAME[dir];
+    [0.5 + dot3(d, s), 0.5 + dot3(d, t)]
+}
+
+/// How to paint a face so that its image's columns run along `u` and its rows
+/// along `v`: the quarter turns, and whether the image is upside down first.
+/// A model file never needs the second, but art unfolded off a box can be the
+/// mirror image of what the face expects.
+pub(crate) fn frame_of(dir: usize, u: [f32; 3], v: [f32; 3]) -> (u8, bool) {
+    let (s, t) = FACE_FRAME[dir];
+    let (a, b) = (dot3(u, s), dot3(u, t));
+    let turn = match (a.round() as i32, b.round() as i32) {
+        (0, 1) => 1,
+        (-1, 0) => 2,
+        (0, -1) => 3,
+        _ => 0,
+    };
+    (turn, a * dot3(v, t) - b * dot3(v, s) < 0.0)
 }
 
 /// The extra quarter turn a face needs so its texture turns with the model.
@@ -726,6 +757,22 @@ impl ResolvedElement {
         (0..3).find(|&i| (self.to[i] - self.from[i]).abs() < 1e-4)
     }
 
+    /// The box around it in the block, turned or not.
+    fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let Some(r) = &self.rot else { return (self.from, self.to) };
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for k in 0..8 {
+            let d = std::array::from_fn(|i| if k >> i & 1 == 0 { self.from[i] } else { self.to[i] } - r.origin[i]);
+            // Only plain turns get here, and the way back from one is its transpose.
+            let p = mat_apply(&mat_t(&r.a), d);
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i] + r.origin[i]);
+                hi[i] = hi[i].max(p[i] + r.origin[i]);
+            }
+        }
+        (lo, hi)
+    }
+
     pub fn is_full_cube(&self) -> bool {
         self.rot.is_none()
             && (0..3).all(|i| self.from[i] <= 0.01 && self.to[i] >= 15.99)
@@ -741,6 +788,38 @@ pub struct ResolvedModel {
 }
 
 impl ResolvedModel {
+    /// What of this model lies in the blocks around its own, as seen from each.
+    /// Anything under half a sixteenth is left out: that much is how a box is
+    /// kept from lying in the same plane as its neighbour.
+    pub fn spills(&self) -> Vec<([i32; 3], ResolvedModel)> {
+        let mut out = Vec::new();
+        for k in (0..27).filter(|&k| k != 13) {
+            let at: [i32; 3] = [k % 3 - 1, k / 9 - 1, k / 3 % 3 - 1];
+            let by = at.map(|v| v as f32 * 16.0);
+            let elements: Vec<_> = self
+                .elements
+                .iter()
+                .filter(|e| {
+                    let (lo, hi) = e.bounds();
+                    (0..3).all(|i| lo[i] < by[i] + 15.5 && hi[i] > by[i] + 0.5)
+                })
+                .map(|e| {
+                    let shift = |p: [f32; 3]| std::array::from_fn(|i| p[i] - by[i]);
+                    ResolvedElement {
+                        from: shift(e.from),
+                        to: shift(e.to),
+                        rot: e.rot.map(|r| Rot { origin: shift(r.origin), ..r }),
+                        faces: e.faces.clone(),
+                    }
+                })
+                .collect();
+            if !elements.is_empty() {
+                out.push((at, ResolvedModel { elements, particle: None }));
+            }
+        }
+        out
+    }
+
     /// A ray that enters this block cannot leave it. Only one thing qualifies:
     /// a single element filling the cell with all six faces declared.
     pub fn is_full_cube(&self) -> bool {

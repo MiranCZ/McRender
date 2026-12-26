@@ -27,9 +27,10 @@ pub const FACES_PER_ELEM: usize = 6;
 /// Sixteenths are not enough: the set uses 162 distinct coordinates and a good
 /// many of them (0.33333, 2.96447, 15.2, 1.02) sit on no sixteenth grid at all.
 /// A 1/256 step is exact to within 1/4096 of a block, and the bias leaves room
-/// for the elements vanilla lets hang outside their own cell.
+/// for the elements vanilla lets hang outside their own cell, a banner and a
+/// dragon's head the farthest.
 const POS_STEP: f32 = 256.0;
-const POS_MIN: f32 = -16.0;
+const POS_MIN: f32 = -64.0;
 /// Sprite rects in half-sixteenths, which the whole vanilla set lands on.
 const UV_STEP: f32 = 2.0;
 
@@ -293,14 +294,14 @@ mod tests {
 
     fn round_trip(v: f32) -> f32 {
         // The shader's own unpacking: model units to block units in one step.
-        quant_pos(v) as f32 / 4096.0 - 1.0
+        quant_pos(v) as f32 / 4096.0 - 4.0
     }
 
     /// Element coordinates have to survive the trip, including the ones off any
     /// sixteenth grid and the ones outside the block.
     #[test]
     fn positions_quantise_finely_enough_to_be_invisible() {
-        for v in [-8.0, -0.41, 0.0, 0.33333, 1.02, 2.96447, 8.0, 15.2, 16.0, 22.78, 24.0] {
+        for v in [-8.0, -0.41, 0.0, 0.33333, 1.02, 2.96447, 8.0, 15.2, 16.0, 22.78, 24.0, -29.3, 45.3] {
             let got = round_trip(v) * 16.0;
             assert!((got - v).abs() < 1.0 / 256.0, "{v} -> {got}");
         }

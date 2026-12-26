@@ -579,6 +579,46 @@ fn nothing_visible_is_left_without_geometry() {
     assert_eq!(a.stats.unresolved_sprites, 0, "materials with an unresolved sprite");
 }
 
+/// The blocks the game draws from code have their own shapes, whichever way they
+/// are turned, and what is too tall for its block goes on in the next.
+#[test]
+fn blocks_drawn_from_code_have_their_shapes() {
+    let Some(a) = assets() else { return };
+    let chest = model(&a, "chest", &[("facing", "south"), ("type", "single")]);
+    close(chest.boxed(0), [1.0, 9.0, 1.0, 15.0, 14.0, 15.0]);
+    close(chest.boxed(1), [1.0, 0.0, 1.0, 15.0, 10.0, 15.0]);
+    close(chest.boxed(2), [7.0, 7.0, 15.0, 9.0, 11.0, 16.0]);
+    let west = model(&a, "chest", &[("facing", "west"), ("type", "single")]);
+    close(west.boxed(2), [0.0, 7.0, 7.0, 1.0, 11.0, 9.0]);
+
+    // The halves of a pair meet with nothing between them.
+    let left = model(&a, "chest", &[("facing", "south"), ("type", "left")]);
+    close(left.boxed(1), [0.0, 0.0, 1.0, 15.0, 10.0, 15.0]);
+    assert!(!left.elements[1].declares(WEST) && left.elements[1].declares(EAST));
+
+    for (name, _) in mcassets::entity::build(Path::new("nowhere")).0 {
+        let m = &a.materials[a.material_for(&name, &HashMap::new()) as usize];
+        assert_eq!(m.flags & material::FLAG_FULL_CUBE, 0, "{name} is still a stand-in");
+    }
+
+    let id = |n: &str, p: &[(&str, &str)]| a.material_for(n, &props(p));
+    let standing = id("red_banner", &[("rotation", "3")]);
+    let hanging = id("red_wall_banner", &[("facing", "east")]);
+    let at = |m: u16| a.spills(m).iter().map(|s| s.0).collect::<Vec<_>>();
+    assert_eq!((at(standing), at(hanging)), (vec![[0, 1, 0]], vec![[0, -1, 0]]));
+    assert!(at(id("chest", &[("facing", "north"), ("type", "single")])).is_empty());
+
+    // Into air and water, and over nothing else.
+    let part = a.spills(standing)[0].1;
+    let water = id("water", &[]);
+    assert_eq!(a.with_spill(mcassets::AIR, part), Some(part));
+    assert!(a.with_spill(water, part).is_some_and(|m| a.materials[m as usize].flags & material::FLAG_WATERLOGGED != 0));
+    assert_eq!(a.with_spill(id("stone", &[]), part), None);
+    let mut grid = mcbake::VoxelGrid { min: [0; 3], dims: [1, 3, 1], data: vec![standing, 0, 0], biomes: vec![0], biome_dims: [1, 1] };
+    grid.spill(vec![[0, 0, 0]], &a);
+    assert_eq!(grid.data, [standing, part, 0]);
+}
+
 /// Widening the burial rule is how a bake starts leaking rays through the
 /// ground, and narrowing it is how it starts costing memory. Both are worth
 /// noticing, so the set is pinned to what a full cube of opaque art means.

@@ -11,6 +11,7 @@
 pub mod atlas;
 pub mod biome;
 pub mod jar;
+pub mod entity;
 pub mod geom;
 pub mod glow;
 pub mod material;
@@ -82,6 +83,9 @@ pub struct Assets {
     levels: [[u16; 8]; 2],
     /// Per material, the one it becomes with water around it.
     logged: Vec<u16>,
+    /// Per material that is larger than its block, what the blocks around it
+    /// show of it.
+    spills: HashMap<u16, Vec<([i32; 3], u16)>>,
     pub stats: CompileStats,
 }
 
@@ -173,6 +177,8 @@ impl Assets {
         let glows: Vec<_> =
             loaded.iter().filter_map(|(s, m)| Some((glow::glow_of(s)?, *m))).collect();
         loaded.extend(glows);
+        let (drawn, cut) = entity::build(&ex.dir("assets/minecraft/textures/entity"));
+        loaded.extend(cut);
         let atlas = Atlas::build(&loaded);
         stats.sprites_solid = s;
         stats.sprites_cutout = c;
@@ -217,6 +223,18 @@ impl Assets {
                         return None;
                     }
                 };
+
+                if let Some(s) = drawn.get(&block) {
+                    let recs = s
+                        .models
+                        .iter()
+                        .filter(|(_, m)| !m.elements.is_empty())
+                        .map(|(k, m)| (k.clone(), m.clone(), material::compile(&block, k, m, &atlas)))
+                        .collect::<Vec<_>>();
+                    if !recs.is_empty() {
+                        return Some((block, s.props.clone(), Vec::new(), recs, false));
+                    }
+                }
 
                 let multipart = f.variants.is_empty() && !f.multipart.is_empty();
                 let (mut key_props, mut domains, mut keys) = if multipart {
@@ -266,9 +284,11 @@ impl Assets {
         let mut geom = GeomTable::default();
         let mut dedup: HashMap<MaterialRecord, u16> = HashMap::new();
         let mut blocks: HashMap<String, BlockEntry> = HashMap::new();
+        let mut spills: HashMap<u16, Vec<([i32; 3], u16)>> = HashMap::new();
 
         for (block, key_props, domains, recs, multipart) in resolved {
             stats.blockstates += 1;
+            let reaching = drawn.contains_key(&block);
             if multipart {
                 stats.multipart += 1;
             }
@@ -276,6 +296,10 @@ impl Assets {
             let mut fallback = AIR;
             for (k, model, mut rec) in recs {
                 stats.variants += 1;
+                let parts = if reaching { model.spills() } else { Vec::new() };
+                if !parts.is_empty() {
+                    rec.flags |= material::FLAG_SPILLS;
+                }
                 rec.geom = geom.add(&model.elements, &atlas);
                 let id = match dedup.get(&rec) {
                     Some(id) => *id,
@@ -296,6 +320,17 @@ impl Assets {
                 };
                 if fallback == AIR {
                     fallback = id;
+                }
+                if !parts.is_empty() && !spills.contains_key(&id) {
+                    let parts = parts.into_iter().map(|(at, m)| {
+                        let mut part = material::compile(&block, &k, &m, &atlas);
+                        part.flags |= material::FLAG_SPILLS;
+                        part.geom = geom.add(&m.elements, &atlas);
+                        materials.push(part);
+                        (at, (materials.len() - 1) as u16)
+                    });
+                    let parts = parts.collect();
+                    spills.insert(id, parts);
                 }
                 variants.insert(k, id);
             }
@@ -327,6 +362,10 @@ impl Assets {
         let logged = waterlogged_twins(&mut materials, water);
         anyhow::ensure!(materials.len() <= u16::MAX as usize, "more materials than ids to give them");
 
+        for (id, parts) in spills.clone() {
+            spills.insert(logged[id as usize], parts);
+        }
+
         let avg_color = materials.iter().map(|m| mean_color(&atlas, &geom, m)).collect();
 
         Ok(Self {
@@ -339,6 +378,7 @@ impl Assets {
             blocks,
             levels,
             logged,
+            spills,
             stats,
         })
     }
@@ -387,6 +427,21 @@ impl Assets {
             .collect::<Vec<_>>()
             .join(",");
         e.variants.get(&key).copied().unwrap_or(e.fallback)
+    }
+
+    /// What a block shows in the ones around it: where, and as which material.
+    pub fn spills(&self, id: u16) -> &[([i32; 3], u16)] {
+        self.spills.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The material `part` of a neighbour makes of a cell holding `here`, if
+    /// there is room for it: in air, or in water, which then surrounds it.
+    pub fn with_spill(&self, here: u16, part: u16) -> Option<u16> {
+        match here {
+            AIR => Some(part),
+            w if self.levels[0].contains(&w) => Some(self.logged[part as usize]),
+            _ => None,
+        }
     }
 
     pub fn block_names(&self) -> impl Iterator<Item = &str> {
@@ -643,10 +698,10 @@ fn fluid_override(block: &str, r: &mut ResolvedModel) {
     r.elements = vec![model::full_cube(still, water, water)];
 }
 
-/// Chests, banners, heads, shulker boxes and the copper statues are drawn by
-/// entity renderers out of `textures/entity/`, so their block models carry no
-/// elements and they would be holes in the world. A cube of the particle sprite
-/// is the plausible stand-in.
+/// A block that Java draws from code and [`entity`] does not know -- one newer
+/// than it, or one whose sheet is missing -- has a model with no elements, and
+/// would be a hole in the world. A cube of the particle sprite is the plausible
+/// stand-in.
 ///
 /// The atlas lookup is the guard, not a name list: `air` names its particle
 /// `minecraft:missingno` and `barrier` names `item/barrier`, neither of which is

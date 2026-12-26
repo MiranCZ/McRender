@@ -39,6 +39,9 @@ pub const FLAG_QUADS_ONLY: u32 = 1 << 5;
 /// Water fills whatever the model leaves of the cell. The traversal shows a ray
 /// from the air the water's surface first, and the model only from inside it.
 pub const FLAG_WATERLOGGED: u32 = 1 << 6;
+/// Part of a model that reaches into other cells, each of which draws its own
+/// part and no more.
+pub const FLAG_SPILLS: u32 = 1 << 7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Liquid {

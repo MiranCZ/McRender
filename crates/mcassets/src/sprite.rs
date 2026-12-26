@@ -42,6 +42,29 @@ pub struct Sprite {
     pub frames: u32,
 }
 
+/// A whole image, for the sheets that hold more than one thing.
+pub struct Image {
+    width: i32,
+    height: i32,
+    rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (w, h, rgba) = to_rgba8(path)?;
+        Ok(Self { width: w as i32, height: h as i32, rgba })
+    }
+
+    /// Clear outside the image.
+    pub fn texel(&self, [x, y]: [i32; 2]) -> [u8; 4] {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return [0; 4];
+        }
+        let i = (y * self.width + x) as usize * 4;
+        std::array::from_fn(|k| self.rgba[i + k])
+    }
+}
+
 /// Expand whatever the file holds into straight RGBA8.
 fn to_rgba8(path: &Path) -> Result<(u32, u32, Vec<u8>)> {
     let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;

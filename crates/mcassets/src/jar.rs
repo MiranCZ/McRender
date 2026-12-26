@@ -13,7 +13,8 @@ use std::{
 };
 
 /// Written into the unpacked tree last, so its presence means all of it is there.
-const STAMP: &str = ".extracted";
+/// Renamed whenever [`wanted`] grows, so that an older tree is filled in.
+const STAMP: &str = ".extracted-2";
 
 /// Names a client jar when the launcher keeps it somewhere unusual.
 pub const JAR_ENV: &str = "MCRENDER_CLIENT_JAR";
@@ -137,11 +138,23 @@ pub struct Extracted {
 /// Which jar entries matter. Everything else -- 1704 advancements, 1586 recipes,
 /// the whole `net/minecraft` class tree -- is left in the archive.
 fn wanted(name: &str) -> bool {
-    const DIRS: [&str; 5] = [
+    const DIRS: [&str; 17] = [
         "assets/minecraft/blockstates/",
         "assets/minecraft/models/block/",
         "assets/minecraft/textures/block/",
         "assets/minecraft/textures/colormap/",
+        "assets/minecraft/textures/entity/banner/b",
+        "assets/minecraft/textures/entity/chest/",
+        "assets/minecraft/textures/entity/conduit/",
+        "assets/minecraft/textures/entity/copper_golem/",
+        "assets/minecraft/textures/entity/creeper/",
+        "assets/minecraft/textures/entity/decorated_pot/",
+        "assets/minecraft/textures/entity/enderdragon/",
+        "assets/minecraft/textures/entity/piglin/",
+        "assets/minecraft/textures/entity/player/wide/",
+        "assets/minecraft/textures/entity/shulker/",
+        "assets/minecraft/textures/entity/skeleton/",
+        "assets/minecraft/textures/entity/zombie/",
         "data/minecraft/worldgen/biome/",
     ];
     DIRS.iter().any(|d| name.starts_with(d)) && !name.ends_with('/')

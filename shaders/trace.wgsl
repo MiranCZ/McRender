@@ -146,6 +146,8 @@ const FLAG_THIN: u32 = 8u;
 const FLAG_FULL_CUBE: u32 = 16u;
 /// Water fills what the model leaves of the cell; word 5 names its material.
 const FLAG_WATERLOGGED: u32 = 64u;
+/// Part of a model that reaches into other cells, each of which has its own part.
+const FLAG_SPILLS: u32 = 128u;
 
 /// Alpha at or above which a translucent texel shades as opaque matter. The
 /// frame lines of the glass art are drawn at 1.0 while every genuinely
@@ -309,10 +311,10 @@ struct Elem {
     rot: u32,
 }
 
-/// Coordinates are 1/256 of a model unit biased by -16, so one multiply-add
+/// Coordinates are 1/256 of a model unit biased by -64, so one multiply-add
 /// takes them to the block-local 0..1 the traversal works in.
 fn elem_pos(w: u32, hi: bool) -> f32 {
-    return f32(select(w & 0xffffu, w >> 16u, hi)) * (1.0 / 4096.0) - 1.0;
+    return f32(select(w & 0xffffu, w >> 16u, hi)) * (1.0 / 4096.0) - 4.0;
 }
 
 fn elem_at(off: u32) -> Elem {
@@ -671,6 +673,10 @@ fn probe_voxel(
             }
         }
         if (best == FAR) { return out; }
+        // Past this cell the next one answers, or whatever is in the way there
+        // does. The nearest hit being out means all of them are.
+        if ((mat_flags(id) & FLAG_SPILLS) != 0u
+            && any(abs(o + rd * best - 0.5) > vec3<f32>(0.5 + SURFACE_EPS))) { return out; }
         out.hit = true;
         out.t = best;
         out.normal = n;
