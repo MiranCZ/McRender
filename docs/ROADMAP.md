@@ -15,9 +15,10 @@ through. Limits that are deliberate are in [RENDERING.md](RENDERING.md).
 - [x] **Denoiser.** `--denoise`, or the switch under *Post*. Off by default,
       since it can soften fine detail. Having it there costs every render about
       2%, for the depth, colour and haze it is guided by.
-- [ ] **Light under water.** Sea pickles and magma do not light the bed, light
-      does not bounce below the surface, there are no caustics, and the camera
-      cannot go under.
+- [x] **Light under water.** Block lights and bounces reach the bed, the sun
+      draws caustics on it, and the camera can go under. Views full of shallow
+      water take about a fifth longer. Still missing are sun shafts under
+      water.
 - [ ] **Distant terrain in reflections.** Land past the detailed window does not
       show in water, and casts no shadow on the land near the camera.
 

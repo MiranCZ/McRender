@@ -1,4 +1,4 @@
-#import mcrender::common::{Knobs, Frame, pcg, rand, r2, sobol2, PI, henyey_greenstein, luminance, value_noise}
+#import mcrender::common::{DRY, Knobs, Frame, pcg, rand, r2, sobol2, PI, henyey_greenstein, luminance, value_noise}
 #import mcrender::sky::{sky_dome, sun_disc, sun_disc_soft, sample_sun, onb, fog_optical_depth,
     fog_inscatter, fog_ambient, fog_sample_distance}
 
@@ -1157,6 +1157,7 @@ fn water_mix(diffuse: vec3<f32>, rd: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
 
 /// Fresnel reflectance of water at normal incidence (n = 1.33).
 const F0_WATER: f32 = 0.02;
+const N_WATER: f32 = 1.33;
 
 /// Fetch at which water is as open as it gets; matches `water::OPEN_MAX`.
 const OPEN_MAX: f32 = 256.0;
@@ -1197,6 +1198,68 @@ fn unpack_fetch(v: f32) -> f32 {
     return exp2(v * log2(1.0 + OPEN_MAX)) - 1.0;
 }
 
+/// What all the waves at one point have in common.
+struct Sea {
+    p: vec2<f32>,
+    longest: f32,
+    steep: f32,
+    open: f32,
+    gusty: f32,
+}
+
+fn sea_at(xz: vec2<f32>, fetch: f32) -> Sea {
+    // Positions relative to a fixed coarse grid: the shortest waves need more
+    // phase than an f32 has left at the world border, and an origin taken from
+    // the window itself would move the waves whenever the window moves.
+    let p = xz - floor(vec2<f32>(vol.min.xz) / 4096.0) * 4096.0;
+    let open = clamp(fetch / OPEN_FULL, 0.004, 1.0);
+    let longest = knobs.wave_scale * pow(open, 2.0 / 3.0);
+    let steep = knobs.wave_amplitude * OPEN_SLOPE * pow(open, 0.45);
+
+    // Gusts are longer than they are wide, and need room to show.
+    let wind = vec2<f32>(cos(WIND), sin(WIND));
+    let along = vec2<f32>(dot(p, wind), dot(p, vec2<f32>(-wind.y, wind.x)));
+    let gust = value_noise(along * vec2<f32>(0.006, 0.013) + 11.7) * 0.6
+        + value_noise(along * vec2<f32>(0.019, 0.047) + 53.1) * 0.4;
+    let gusty = mix(1.0, mix(0.25, 1.6, smoothstep(0.3, 0.7, gust)), smoothstep(0.05, 0.6, open));
+    return Sea(p, longest, steep, open, gusty);
+}
+
+struct Wave {
+    d: vec2<f32>,
+    k: f32,
+    /// Its part of the spectrum, and how much of that this water raises.
+    share: f32,
+    power: f32,
+    s: f32,
+    u: f32,
+}
+
+fn wave(sea: Sea, i: u32) -> Wave {
+    let u = (f32(i) + 0.5) / f32(WAVES);
+    let len = knobs.wave_scale * exp(log(RIPPLE / knobs.wave_scale) * u);
+    // Golden-ratio steps spread the directions evenly however many of the
+    // waves a stretch of water has. Long waves keep to the wind, ripples
+    // run every way.
+    let s = fract(f32(i) * 0.61803399 + 0.31);
+    let angle = WIND + (s * 2.0 - 1.0) * mix(1.0, 2.8, u);
+    let share = pow(len / knobs.wave_scale, 0.7);
+    let cut = len / (sea.longest * 1.3);
+    let c2 = cut * cut;
+    // Gusts are too brief to raise anything but the short waves.
+    let power = share / (1.0 + c2 * c2 * c2) * mix(1.0, sea.gusty * sea.gusty, smoothstep(0.1, 0.6, u));
+    return Wave(vec2<f32>(cos(angle), sin(angle)), 2.0 * PI / len, share, power, s, u);
+}
+
+fn wave_phase(w: Wave, p: vec2<f32>) -> f32 {
+    let drift = value_noise(p * w.k / (2.0 * PI * 3.7) + vec2<f32>(w.s * 97.0, w.u * 61.0));
+    // The phase moves each wave the distance time would.
+    return dot(w.d, p) * w.k + drift * 4.0 * PI + w.s * 40.0 + knobs.wave_phase * sqrt(w.k) * 1.4;
+}
+
+/// Makes the mean square of a wave's slope one.
+const PEAKED: f32 = 3.05;
+
 /// The surface of the water at `xz`, seen along `dir` from `t` away.
 ///
 /// A sum of waves from `wave_scale` down to ripples, spread around the wind.
@@ -1215,20 +1278,7 @@ fn unpack_fetch(v: f32) -> f32 {
 /// the slope comes back as `rough`, for `ripple_normal` to draw from: far water
 /// is a blurred mirror, not a flat one.
 fn water_surface(xz: vec2<f32>, dir: vec3<f32>, t: f32, fetch: f32) -> Water {
-    // Positions relative to a fixed coarse grid: the shortest waves need more
-    // phase than an f32 has left at the world border, and an origin taken from
-    // the window itself would move the waves whenever the window moves.
-    let p = xz - floor(vec2<f32>(vol.min.xz) / 4096.0) * 4096.0;
-    let open = clamp(fetch / OPEN_FULL, 0.004, 1.0);
-    let longest = knobs.wave_scale * pow(open, 2.0 / 3.0);
-    let steep = knobs.wave_amplitude * OPEN_SLOPE * pow(open, 0.45);
-
-    // Gusts are longer than they are wide, and need room to show.
-    let wind = vec2<f32>(cos(WIND), sin(WIND));
-    let along = vec2<f32>(dot(p, wind), dot(p, vec2<f32>(-wind.y, wind.x)));
-    let gust = value_noise(along * vec2<f32>(0.006, 0.013) + 11.7) * 0.6
-        + value_noise(along * vec2<f32>(0.019, 0.047) + 53.1) * 0.4;
-    let gusty = mix(1.0, mix(0.25, 1.6, smoothstep(0.3, 0.7, gust)), smoothstep(0.05, 0.6, open));
+    let sea = sea_at(xz, fetch);
 
     // A pixel is far longer on the water along the view than across it.
     let flat_dir = dir.xz / max(length(dir.xz), 1e-4);
@@ -1238,45 +1288,110 @@ fn water_surface(xz: vec2<f32>, dir: vec3<f32>, t: f32, fetch: f32) -> Water {
     var g = vec2<f32>(0.0);
     var lost = 0.0;
     var total = 0.0;
-    let span = log(RIPPLE / knobs.wave_scale);
     for (var i = 0u; i < WAVES; i++) {
-        let u = (f32(i) + 0.5) / f32(WAVES);
-        let len = knobs.wave_scale * exp(span * u);
-        // Golden-ratio steps spread the directions evenly however many of the
-        // waves a stretch of water has. Long waves keep to the wind, ripples
-        // run every way.
-        let s = fract(f32(i) * 0.61803399 + 0.31);
-        let angle = WIND + (s * 2.0 - 1.0) * mix(1.0, 2.8, u);
-        let d = vec2<f32>(cos(angle), sin(angle));
-        let k = 2.0 * PI / len;
-
-        let share = pow(len / knobs.wave_scale, 0.7);
-        total += share;
-        let cut = len / (longest * 1.3);
-        let c2 = cut * cut;
-        // Gusts are too brief to raise anything but the short waves.
-        let power = share / (1.0 + c2 * c2 * c2) * mix(1.0, gusty * gusty, smoothstep(0.1, 0.6, u));
-
-        let across = k * length(footprint
-            * vec2<f32>(dot(d, flat_dir), d.x * flat_dir.y - d.y * flat_dir.x));
+        let w = wave(sea, i);
+        total += w.share;
+        let across = w.k * length(footprint
+            * vec2<f32>(dot(w.d, flat_dir), w.d.x * flat_dir.y - w.d.y * flat_dir.x));
         let keep = exp(-across * across * 0.125);
-        lost += power * (1.0 - keep * keep);
-        if (keep > 0.01 && power > 1e-4) {
-            let drift = value_noise(p / (len * 3.7) + vec2<f32>(s * 97.0, u * 61.0));
-            // The phase moves each wave the distance time would.
-            let ph = dot(d, p) * k + drift * 4.0 * PI + s * 40.0
-                + knobs.wave_phase * sqrt(k) * 1.4;
-            // Peaked crests and flat troughs. 3.05 makes the slope's mean
-            // square one.
-            g += d * (cos(ph) * exp(sin(ph) - 1.0) * 3.05 * sqrt(power) * keep);
+        lost += w.power * (1.0 - keep * keep);
+        if (keep > 0.01 && w.power > 1e-4) {
+            let ph = wave_phase(w, sea.p);
+            // Peaked crests and flat troughs.
+            g += w.d * (cos(ph) * exp(sin(ph) - 1.0) * PEAKED * sqrt(w.power) * keep);
         }
     }
-    let norm = steep / sqrt(total);
+    let norm = sea.steep / sqrt(total);
     g *= norm;
     var out: Water;
     out.n = normalize(vec3<f32>(-g.x, 1.0, -g.y));
     out.rough = lost * norm * norm;
     return out;
+}
+
+/// How far a slope of one throws the sun, per block of water below it.
+const BEND: f32 = 0.25;
+/// The brightest a caustic gets. Past its focus the light has folded over
+/// itself, and one fold is all `caustic` looks at.
+const CAUSTIC_MAX: f32 = 5.0;
+
+/// How much the waves over a point `path` blocks down the refracted sun gather
+/// its light there, or thin it out: 1 on average, and exactly 1 under a mirror.
+/// `xz` is where that sun ray crossed the surface, `width` what a pixel covers.
+///
+/// Each crest is a lens. The ground a patch of surface lights is that patch
+/// moved by `BEND * path` times its slope, so its light is spread by the
+/// determinant of that map. A wave that would focus well short of the bed has
+/// long blurred into even light by the time it gets there, so it is left out:
+/// shallow water shows the net of its ripples and deep water only its swell.
+fn caustic(xz: vec2<f32>, path: f32, fetch: f32, width: f32) -> f32 {
+    let bend = BEND * path;
+    var sea = sea_at(xz, fetch);
+    if (sea.steep < 1e-4 || bend < 1e-3) { return 1.0; }
+    // The first round finds which point of the surface lights this one.
+    var g = vec2<f32>(0.0);
+    var xx = 0.0;
+    var yy = 0.0;
+    var xy = 0.0;
+    for (var round = 0u; round < 2u; round++) {
+        let p = sea.p - g * bend;
+        g = vec2<f32>(0.0);
+        var total = 0.0;
+        for (var i = 0u; i < WAVES; i++) {
+            let w = wave(sea, i);
+            total += w.share;
+            if (w.power < 1e-4) { continue; }
+            // All the shares add up to about a third of the waves there are.
+            let slope = PEAKED * sqrt(w.power / f32(WAVES) * 3.0) * sea.steep;
+            let focus = bend * w.k * slope * 1.5;
+            let blur = w.k * width;
+            let keep = exp(-blur * blur * 0.125) / (1.0 + focus * focus);
+            if (keep < 0.02) { continue; }
+            let ph = wave_phase(w, p);
+            let sn = sin(ph);
+            let cs = cos(ph);
+            let e = exp(sn - 1.0) * PEAKED * sqrt(w.power) * keep;
+            g += w.d * (cs * e);
+            let c = (cs * cs - sn) * e * w.k;
+            xx += f32(round) * c * w.d.x * w.d.x;
+            yy += f32(round) * c * w.d.y * w.d.y;
+            xy += f32(round) * c * w.d.x * w.d.y;
+        }
+        let norm = sea.steep / sqrt(total);
+        g *= norm;
+        xx *= norm;
+        yy *= norm;
+        xy *= norm;
+    }
+    let spread = (1.0 + bend * xx) * (1.0 + bend * yy) - bend * bend * xy * xy;
+    return 1.0 / max(abs(spread), 1.0 / CAUSTIC_MAX);
+}
+
+/// The way to the sun from below the surface.
+fn sun_below(l: vec3<f32>) -> vec3<f32> {
+    let flat = l.xz / N_WATER;
+    return vec3<f32>(flat.x, sqrt(1.0 - dot(flat, flat)), flat.y);
+}
+
+/// Fresnel from inside: past the critical angle all of it stays in.
+fn water_fresnel_below(cos_in: f32) -> f32 {
+    let sin2 = N_WATER * N_WATER * (1.0 - cos_in * cos_in);
+    if (sin2 >= 1.0) { return 1.0; }
+    return F0_WATER + (1.0 - F0_WATER) * pow(1.0 - sqrt(1.0 - sin2), 5.0);
+}
+
+/// What a body of water looks like by itself, under the open sky and `lit` of
+/// the sun.
+fn water_glow(tint: vec3<f32>, l: vec3<f32>, lit: vec3<f32>) -> vec3<f32> {
+    return tint * (analytic_ambient(vec3<f32>(0.0, 1.0, 0.0))
+        + max(l.y, 0.0) * lit * knobs.sun_intensity * knobs.sun_color);
+}
+
+/// How far a ray in the water can go before it is out of it, with a little over
+/// so that a march to there gets there.
+fn wet_reach(o: vec3<f32>, dir: vec3<f32>, top: f32) -> f32 {
+    if (dir.y < 1e-4) { return 512.0; }
+    return clamp((top - o.y) / dir.y + 0.01, 0.0, 512.0);
 }
 
 /// What water looks like where its floor is not known: outside the window. `body`
@@ -1833,11 +1948,11 @@ fn emitter_odds(expected: f32) -> f32 {
 /// a lava lake's surface shadows itself from one end and not from the other, and
 /// it lit cavern walls 0.8% of full scale too bright. Nor was it much sooner --
 /// the cost is the cold fetch, not the distance.
-fn emitter_vis(light: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+fn emitter_vis(light: vec3<f32>, p: vec3<f32>, wet: bool) -> vec3<f32> {
     let to = light - p;
     let dist = length(to);
     let ldir = to / max(dist, 1e-4);
-    return shadow_vis(trace(p + ldir * 1e-3, ldir, max(dist - 0.6, 0.0), 512u, true, false, true));
+    return shadow_vis(trace(p + ldir * 1e-3, ldir, max(dist - 0.6, 0.0), 512u, true, wet, true));
 }
 
 /// One brick's list: the lights that reach it, found by the bake.
@@ -2039,13 +2154,25 @@ fn pick_light(s: Site, u: vec2<f32>, seed: ptr<function, u32>) -> Pick {
 /// in and `scale` the brightness of what is still to come after that. The pick
 /// is worth a shadow ray only sometimes where the answer is likely too dim to
 /// see; see `emitter_odds`.
-fn light_from(pick: Pick, p: vec3<f32>, k: vec3<f32>, scale: f32, coin: f32) -> vec3<f32> {
+fn light_from(pick: Pick, p: vec3<f32>, k: vec3<f32>, scale: f32, coin: f32, wet: bool) -> vec3<f32> {
     if (pick.sum <= 0.0) { return vec3<f32>(0.0); }
     let expected = k * emitter_power(pick.light) / emitter_luma(pick.light)
         * pick.sum * knobs.emissive_intensity;
     let odds = emitter_odds(luminance(expected) * scale);
     if (coin >= odds) { return vec3<f32>(0.0); }
-    return expected * emitter_vis(emitter_pos(pick.light), p) / (odds * pick.vis);
+    return expected * emitter_vis(emitter_pos(pick.light), p, wet) / (odds * pick.vis);
+}
+
+/// The water a path is in, if it is in any.
+struct Body {
+    wet: bool,
+    /// Whether it was entered through its top, so that `top` is where it ends.
+    /// Through the side of a fall there is no telling.
+    level: bool,
+    top: f32,
+    tint: vec3<f32>,
+    /// What it looks like when there is nothing else to see in it.
+    glow: vec3<f32>,
 }
 
 /// Block light at a diffuse vertex, one shadow ray.
@@ -2063,11 +2190,19 @@ fn sample_emitters(
     scale: f32,
     u: vec2<f32>,
     seed: ptr<function, u32>,
+    body: Body,
 ) -> vec3<f32> {
     // A hair inside the surface, so the list is the one of the brick the surface
     // is in and not of the air in front of it.
     let pick = pick_light(Site(p, p - n * 0.01, n, false), u, seed);
-    return light_from(pick, org_bias, alb / PI, scale, rand(seed));
+    var k = alb / PI;
+    if (body.wet && pick.sum > 0.0) {
+        // Only the part of the way that is under water, for a light that is not.
+        let to = emitter_pos(pick.light) - p;
+        let under = clamp((body.top - p.y) / max(to.y, 1e-3), 0.0, 1.0);
+        k *= pow(body.tint, vec3<f32>(length(to) * select(1.0, under, to.y > 0.0) / knobs.water_clarity));
+    }
+    return light_from(pick, org_bias, k, scale, rand(seed), body.wet);
 }
 
 // ---------------------------------------------------------------------------
@@ -2152,7 +2287,7 @@ fn fog_glow(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32, seed: ptr<functio
     let fac = 1.0 - exp(-tau);
     let p = ro + rd * fog_sample_distance(knobs, ro, rd, span, tau, draw2(DIM_FOG_GLOW).x);
     let pick = pick_light(Site(p, p, rd, true), draw2(DIM_FOG_LIGHT), seed);
-    return light_from(pick, p, knobs.fog_tint * fac, 1.0, rand(seed));
+    return light_from(pick, p, knobs.fog_tint * fac, 1.0, rand(seed), false);
 }
 
 fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
@@ -2192,6 +2327,9 @@ fn fog_haze(ro: vec3<f32>, rd: vec3<f32>, span: f32, tau: f32) -> vec3<f32> {
     return (knobs.fog_tint * e_sun * (phase * knobs.volumetric_intensity) * lit
         + fog_ambient(knobs, rd) * open) * (1.0 - exp(-tau));
 }
+
+/// Frames between two looks at how light bounces under water at one pixel.
+const WET_EVERY: u32 = 3u;
 
 /// Samples the guides are averaged over. They settle long before the light does,
 /// and half floats would stop taking notice of more.
@@ -2265,7 +2403,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rd = normalize(fp - ro);
     }
 
-    var h = trace(ro, rd, knobs.max_dist, 2048u, true, false, false);
+    let wet = knobs.cam_water > DRY;
+    var reach = knobs.max_dist;
+    if (wet) { reach = min(reach, wet_reach(ro, rd, knobs.cam_water)); }
+    var h = trace(ro, rd, reach, 2048u, true, wet, false);
     let lod = lod_for(h.t);
 
     var color = vec3<f32>(0.0);
@@ -2285,7 +2426,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     hz.hit = false;
     hz.steps = 0u;
     var hz_shade = vec3<f32>(0.0);
-    if (h.material == 0u && !h.exhausted && knobs.horizon_enabled != 0u && knobs.debug_mode != 8u) {
+    if (h.material == 0u && !h.exhausted && !wet && knobs.horizon_enabled != 0u && knobs.debug_mode != 8u) {
         hz = march_horizon(ro, rd, 0.0, HZ_OPEN_SKY);
         h.steps += hz.steps;
         if (hz.hit) {
@@ -2338,6 +2479,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 color += shade_glow(h, hit_p, lod, albedo) * mat_pbr(h.material).w * 3.0;
             }
         }
+        if (wet) {
+            let tint = max(biome_tint(TINT_WATER, 0u, ro), vec3<f32>(0.02));
+            let tr = pow(tint, vec3<f32>(h.t / knobs.water_clarity));
+            color = color * tr + (vec3<f32>(1.0) - tr) * water_glow(tint, knobs.sun_dir, vec3<f32>(1.0))
+                * pow(tint, vec3<f32>((knobs.cam_water - ro.y) / knobs.water_clarity));
+        }
     } else {
         // The path tracer. One vertex per bounce; at each vertex the sun is
         // sampled directly (one direction from its disc -- averaged over the
@@ -2370,9 +2517,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var lobe = LOBE_SHARP;
         // What is left of the disc for such a ray, where it was also aimed at.
         var disc_share = 1.0;
-        var water_top = 0.0;
-        var water_c = vec3<f32>(1.0);
-        var l_body = vec3<f32>(0.0);
+        var body: Body;
+        // Leaving the water gathers the whole sky into a cone, which this owes
+        // back to a path that goes in again.
+        var gathered = false;
+        if (wet) {
+            seg = SEG_WATER;
+            body.wet = true;
+            body.level = true;
+            body.top = knobs.cam_water;
+            body.tint = max(biome_tint(TINT_WATER, 0u, ro), vec3<f32>(0.02));
+            let l = sample_sun(knobs, sun_u);
+            var lit = vec3<f32>(0.0);
+            if (l.y > 0.0) {
+                let up = vec3<f32>(ro.x, body.top + 1.0 / 128.0, ro.z);
+                lit = shadow_vis(trace(up, l, 512.0, 512u, true, true, true));
+            }
+            body.glow = water_glow(body.tint, l, lit)
+                * pow(body.tint, vec3<f32>((body.top - ro.y) / knobs.water_clarity));
+        }
         // Translucent pass-throughs this path has made. Bounded separately from
         // `depth`: a window must not spend a bounce, but eight panes deep the
         // transmittance product is invisible and the path ends as absorption.
@@ -2384,10 +2547,75 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // sampled lights for them.
         var nee_prev = false;
 
+        // The next segment. Every branch below only says where it goes and this
+        // one place marches it: the march is inlined wherever it is called, and
+        // rays that took different branches march side by side here.
+        var ahead = 0.0;
+        var under = false;
         var depth = 0u;
         loop {
+            if (ahead > 0.0) { cur = trace(org, dir, ahead, 512u, true, under, false); }
             // Debug mode 8: only light that has bounced at least once.
             let gate = f32(depth > 0u || knobs.debug_mode != 8u);
+
+            if (seg == SEG_WATER && body.level && dir.y > 1e-4) {
+                let out_t = max((body.top - org.y) / dir.y, 0.0);
+                if (out_t < cur.t && !cur.exhausted) {
+                    // Up against the surface from below. Crossing it costs no
+                    // bounce, any more than a window does.
+                    filters += 1u;
+                    if (filters > MAX_FILTER_EVENTS) { break; }
+                    let tr = pow(body.tint, vec3<f32>(out_t / knobs.water_clarity));
+                    radiance += gate * thru * (vec3<f32>(1.0) - tr) * body.glow;
+                    thru *= tr;
+                    path_t += out_t;
+                    var p = org + dir * out_t;
+                    var nw = vec3<f32>(0.0, -1.0, 0.0);
+                    var u = vec2<f32>(rand(&seed), rand(&seed));
+                    let sampled = lobe == LOBE_SAMPLED;
+                    if (!sampled) {
+                        // Off a bounce the exact wave does not matter.
+                        nw = ripple_normal(water_surface(p.xz, dir, path_t, water_fetch(p.xz)),
+                            vec3<f32>(dir.x, -dir.y, dir.z), draw2(DIM_RIPPLE + depth));
+                        nw = vec3<f32>(nw.x, -nw.y, nw.z);
+                        if (dot(dir, nw) > -0.02) { nw = vec3<f32>(0.0, -1.0, 0.0); }
+                        u.x = draw2(DIM_PATH + depth * 4u + 2u).x;
+                        lobe = LOBE_ROUGH;
+                        disc_share = 1.0;
+                        if (depth == 0u) {
+                            seen_n = vec3<f32>(0.0, -1.0, 0.0);
+                            seen_t = out_t;
+                        }
+                        depth = min(depth + 1u, nb);
+                    }
+                    if (u.x < water_fresnel_below(-dot(dir, nw))) {
+                        dir = reflect(dir, nw);
+                        dir.y = min(dir.y, -0.02);
+                        dir = normalize(dir);
+                        p.y = body.top - 1.0 / 128.0;
+                        nee_prev = false;
+                        org = p;
+                        ahead = 512.0;
+                        under = true;
+                        continue;
+                    }
+                    dir = refract(dir, nw, N_WATER);
+                    dir.y = max(dir.y, 0.02);
+                    dir = normalize(dir);
+                    p.y = body.top + 1.0 / 128.0;
+                    if (sampled) {
+                        // Of the directions a bounce picks only those in the
+                        // cone get out, and each stands for that much more sky.
+                        thru *= N_WATER * N_WATER;
+                        gathered = true;
+                    }
+                    seg = SEG_SPECULAR;
+                    org = p;
+                    ahead = knobs.max_dist;
+                    under = false;
+                    continue;
+                }
+            }
 
             if (cur.material == 0u) {
                 if (seg == SEG_WATER) {
@@ -2396,7 +2624,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // window. Exhaustion lands here too, deliberately -- the
                     // body colour, not black, not sky.
                     radiance += gate * thru * unseen_floor(
-                        l_body, water_c, water_fetch(org.xz), 1.0 / max(-dir.y, 0.1));
+                        body.glow, body.tint, water_fetch(org.xz), 1.0 / max(-dir.y, 0.1));
                 } else if (!cur.exhausted) {
                     // Running out of steps is absorption, not sky.
                     if (depth == 0u) {
@@ -2435,15 +2663,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (seg == SEG_WATER) {
                 // Beer-Lambert over the segment behind, plus the body's own
                 // in-scatter: T * (what the floor returns) + (1-T) * body.
-                let tr = pow(water_c, vec3<f32>(cur.t / knobs.water_clarity));
-                radiance += gate * thru * (vec3<f32>(1.0) - tr) * l_body;
+                let tr = pow(body.tint, vec3<f32>(cur.t / knobs.water_clarity));
+                radiance += gate * thru * (vec3<f32>(1.0) - tr) * body.glow;
                 thru *= tr;
             }
 
             // Indirect light is low-frequency, so bounce fetches go one mip
             // coarser per depth -- but a mirror image or a refracted floor is
             // structure, not bounce blur, so those segments hold the mip.
-            let mip_bias = max(f32(depth) - select(0.0, 1.0, seg != SEG_DIFFUSE), 0.0);
+            let blurred = seg == SEG_DIFFUSE || (seg == SEG_WATER && lobe == LOBE_SAMPLED);
+            let mip_bias = max(f32(depth) - select(1.0, 0.0, blurred), 0.0);
             let mip = min(lod_for(path_t) + mip_bias, MAX_LOD);
             let alb = shade_albedo(cur, p, mip);
             let flags = mat_flags(cur.material);
@@ -2532,7 +2761,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     org = org_bias + dir * 1e-3;
                     // max_dist, not 512: a mirror truncated short turns
                     // reflected mountains into sky across a large lake.
-                    cur = trace(org, dir, knobs.max_dist, 512u, true, false, false);
+                    ahead = knobs.max_dist;
+                    under = false;
                     depth += 1u;
                     continue;
                 }
@@ -2541,9 +2771,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // total internal reflection cannot occur; the only degenerate
                 // case is a wave normal on the wrong side of a grazing ray,
                 // and the geometric face always gives a valid direction.
-                var rdir = refract(dir, nw, 1.0 / 1.33);
+                var rdir = refract(dir, nw, 1.0 / N_WATER);
                 if (dot(dir, nw) >= 0.0 || dot(rdir, n) >= -0.02) {
-                    rdir = refract(dir, n, 1.0 / 1.33);
+                    rdir = refract(dir, n, 1.0 / N_WATER);
                 }
                 var lit_s = vec3<f32>(0.0);
                 if (ldir.y > 0.0) {
@@ -2555,10 +2785,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // Clamped away from zero so the transmittance pow is finite;
                 // the biome layer is the same colour the old placeholder used
                 // as albedo, reinterpreted as the medium.
-                water_c = max(biome_tint(TINT_WATER, cur.material, p), vec3<f32>(0.02));
-                water_top = p.y;
-                l_body = water_c * (analytic_ambient(vec3<f32>(0.0, 1.0, 0.0))
-                    + max(ldir.y, 0.0) * lit_s * knobs.sun_intensity * knobs.sun_color);
+                body.wet = true;
+                body.level = cur.dir == 1u;
+                body.top = p.y;
+                body.tint = max(biome_tint(TINT_WATER, cur.material, p), vec3<f32>(0.02));
+                body.glow = water_glow(body.tint, ldir, lit_s);
+                if (gathered) {
+                    thru /= N_WATER * N_WATER;
+                    gathered = false;
+                }
                 seg = SEG_WATER;
                 // Refraction bends through the same wave normal the reflection
                 // mirrors off, so a ray that crosses the body and leaves it is
@@ -2568,7 +2803,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 nee_prev = false;
                 dir = rdir;
                 org = p - n * (1.0 / 128.0) + dir * 1e-3;
-                cur = trace(org, dir, 512.0, 512u, true, true, false);
+                ahead = 512.0;
+                under = true;
                 depth += 1u;
                 continue;
             }
@@ -2616,7 +2852,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // water on both sides.
                     let immersed = underwater && (flags & FLAG_WATERLOGGED) != 0u;
                     seg = select(SEG_SPECULAR, SEG_WATER, immersed);
-                    cur = trace(org, dir, knobs.max_dist, 512u, true, immersed, false);
+                    ahead = knobs.max_dist;
+                    under = immersed;
                     // Deliberately no depth increment: a window does not spend
                     // a bounce.
                     continue;
@@ -2626,9 +2863,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             let thin = (flags & FLAG_THIN) != 0u && knobs.leaf_transmission > 0.0;
-            let ndl = dot(n, ldir);
+            // Below a level surface the sun comes from where that bends it to.
+            let deep = underwater && body.level;
+            let below = select(0.0, max(body.top - p.y, 0.0), underwater);
+            var sdir = ldir;
+            if (deep && ldir.y > 0.0) { sdir = sun_below(ldir); }
+            let ndl = dot(n, sdir);
             var lit = vec3<f32>(0.0);
-            if (ndl > 0.0 || (thin && ndl < 0.0)) {
+            if ((ndl > 0.0 || (thin && ndl < 0.0)) && !(deep && ldir.y <= 0.0)) {
                 // A vertex facing away needs no shadow ray: its cosine is zero.
                 // A thin leaf is the exception: the sun behind it lights its
                 // front through the transmission lobe, and the ray starts on
@@ -2637,43 +2879,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 // the back, so exactly one cosine is nonzero and nothing counts
                 // the sun twice.
                 let side = select(-1.0, 1.0, ndl > 0.0);
-                // From under a water surface the ray skips water and pays a
-                // straight-line Beer-Lambert for the column above instead; the
-                // shadow path's own refraction is ignored.
-                let sh = trace(p + n * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, underwater, true);
-                lit = shadow_vis(sh);
-            }
-            var sun_att = vec3<f32>(1.0);
-            if (underwater) {
-                // Clamped at zero: a side-face entry can refract upward, and a
-                // negative depth would amplify rather than absorb.
-                let below = max(water_top - p.y, 0.0);
-                sun_att = pow(water_c, vec3<f32>((below / max(ldir.y, 0.05)) / knobs.water_clarity));
+                // The shadow ray does not bend at the surface: a second one from
+                // there on costs half as much again as the whole of the rest,
+                // to move shadows under water by less than their depth.
+                lit = shadow_vis(trace(
+                    p + n * (side / 128.0) + ldir * 1e-3, ldir, 512.0, 512u, true, underwater, true));
+                if (deep) {
+                    // The beam is as much wider in the water as it is steeper,
+                    // and what it hits level gets what it would have without.
+                    let path = below / sdir.y;
+                    lit *= pow(body.tint, vec3<f32>(path / knobs.water_clarity)) * (ldir.y / sdir.y);
+                    if (lobe != LOBE_SAMPLED && luminance(lit) > 0.0) {
+                        let s = p.xz + sdir.xz * path;
+                        lit *= caustic(s, path, water_fetch(s), path_t * knobs.pixel_cone);
+                    }
+                } else if (underwater) {
+                    // In the side of a fall there is no telling where it bent.
+                    lit *= pow(body.tint, vec3<f32>((below / max(ldir.y, 0.05)) / knobs.water_clarity));
+                }
             }
             if (depth == 0u) { shadow_term = luminance(lit); }
             let sun_cos = max(ndl, 0.0)
                 + select(0.0, knobs.leaf_transmission * max(-ndl, 0.0), thin);
-            radiance += gate * thru * alb * sun_cos * lit * sun_att
+            radiance += gate * thru * alb * sun_cos * lit
                 * knobs.sun_intensity * knobs.sun_color;
             if ((flags & FLAG_EMISSIVE) != 0u && !nee_prev) {
                 radiance += gate * thru * shade_glow(cur, p, mip, alb) * mat_pbr(cur.material).w * 3.0;
             }
 
             // Block lights, sampled the way the sun is: one shadow ray per
-            // vertex, at an emitter RIS picks from the list. Skipped underwater
-            // with the rest of the below-surface scope cut.
+            // vertex, at an emitter RIS picks from the list.
             var nee_ran = false;
-            if (!underwater && knobs.emissive_intensity > 0.0 && emitter_count() > 0u) {
+            if (knobs.emissive_intensity > 0.0 && emitter_count() > 0u) {
+                var around = body;
+                around.wet = underwater;
                 radiance += gate * thru * sample_emitters(
-                    p, n, alb, org_bias, luminance(thru), draw2(DIM_PATH + depth * 4u + 3u), &seed);
+                    p, n, alb, org_bias, luminance(thru), draw2(DIM_PATH + depth * 4u + 3u), &seed, around);
                 nee_ran = true;
             }
 
-            if (underwater) {
-                // Scope cut: no bounces below the surface. The analytic ambient
-                // stands in for the skylight the terminated path would gather,
-                // absorbed over the same vertical column as the sun term.
-                let sky_att = pow(water_c, vec3<f32>(max(water_top - p.y, 0.0) / knobs.water_clarity));
+            if (underwater && (!body.level || (depth >= nb && lobe != LOBE_SAMPLED))) {
+                // Nothing will go and look for the sky from here, so the
+                // unshadowed one stands in for it.
+                let sky_att = pow(body.tint, vec3<f32>(below / knobs.water_clarity));
                 radiance += gate * thru * alb * analytic_ambient(n) * sky_att;
                 break;
             }
@@ -2681,6 +2929,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (depth >= nb) { break; }
 
             thru *= alb;
+
+            if (deep && depth < 2u && frame.index >= WET_EVERY) {
+                // Light between the bed and the water is soft and dim, and costs
+                // as much again as everything else. Like the haze, whole tiles
+                // take turns at it, for as much more each time.
+                let tile = pcg((gid.x >> 3u) + (gid.y >> 3u) * 4099u + 77u);
+                if ((frame.index + tile) % WET_EVERY != 0u) { break; }
+                thru *= f32(WET_EVERY);
+            }
 
             if (depth >= 2u) {
                 // Russian roulette from the third bounce ray on. The upper
@@ -2705,7 +2962,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             lobe = LOBE_SAMPLED;
             disc_share = 1.0;
             nee_prev = nee_ran;
-            cur = trace(org, dir, 512.0, 512u, true, false, false);
+            if (underwater) {
+                seg = SEG_WATER;
+                // What the water here glows with came down through the rest.
+                if (depth < 2u) { body.glow *= pow(body.tint, vec3<f32>(below / knobs.water_clarity)); }
+                ahead = max(wet_reach(org, dir, body.top), 1e-3);
+            } else {
+                ahead = 512.0;
+            }
+            under = underwater;
             depth += 1u;
         }
         color = radiance;
@@ -2726,7 +2991,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (h.material == 0u && !h.exhausted) {
         fog_t = select(HZ_OPEN_SKY, hz.t, hz.hit);
     }
-    if (knobs.debug_mode != 8u) {
+    if (knobs.debug_mode != 8u && !wet) {
         let tau = fog_optical_depth(knobs, ro, rd, fog_t);
         let tr = exp(-tau);
         color = color * tr;
@@ -2765,7 +3030,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         haze = color - behind;
     }
 
-    let sky = h.material == 0u && !hz.hit;
+    let sky = h.material == 0u && !hz.hit && !wet;
     pack_guide(pixel, seen_c, select(1.0 / max(seen_t, 1e-2), 0.0, sky), seen_n);
 
     switch knobs.debug_mode {

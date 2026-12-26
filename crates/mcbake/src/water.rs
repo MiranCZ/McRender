@@ -114,6 +114,84 @@ pub fn openness(vol: &BrickVolume, bodies: &[Body], occludes: &[bool], ring: &mu
     out
 }
 
+/// The water in the window as spans of each column, to look up whether a point
+/// is under it. The shell alone cannot say: the inside of a lake is as absent
+/// from it as the air is.
+pub struct Pools {
+    min: [i32; 3],
+    dims: [u32; 3],
+    spans: Vec<Span>,
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    column: u32,
+    /// From the top of the block below, in blocks above the window's floor.
+    low: u16,
+    /// Up to the surface, in the same and [`Span::PARTS`] of a block.
+    high: u16,
+}
+
+impl Span {
+    const PARTS: f32 = 128.0;
+}
+
+impl Pools {
+    pub fn new(vol: &BrickVolume, bodies: &[Body]) -> Self {
+        let bd = vol.brick_dims;
+        let mut spans: Vec<Span> = (0..bd[0] * bd[2])
+            .into_par_iter()
+            .flat_map_iter(|i| Self::brick_column(vol, bodies, i % bd[0], i / bd[0]))
+            .collect();
+        spans.sort_unstable_by_key(|s| (s.column, s.low));
+        Self { min: vol.min, dims: vol.dims, spans }
+    }
+
+    /// The spans of 8x8 columns, walked down through whatever bricks are stored.
+    fn brick_column(vol: &BrickVolume, bodies: &[Body], bx: u32, bz: u32) -> Vec<Span> {
+        let bd = vol.brick_dims;
+        let mut out = Vec::new();
+        let mut open = [None::<u16>; (BRICK * BRICK) as usize];
+        for by in (0..bd[1]).rev() {
+            if vol.index[((bz * bd[1] + by) * bd[0] + bx) as usize] & EMPTY != 0 {
+                continue;
+            }
+            for (c, high) in open.iter_mut().enumerate() {
+                let (x, z) = (bx * BRICK + c as u32 % BRICK, bz * BRICK + c as u32 / BRICK);
+                for y in (by * BRICK..(by + 1) * BRICK).rev() {
+                    let Some((mat, level)) = vol.fluid_at(x, y, z) else { continue };
+                    if bodies.get(mat as usize).is_some_and(Body::has_water) {
+                        high.get_or_insert(((y as f32 + level) * Span::PARTS) as u16);
+                    } else if let Some(high) = high.take() {
+                        out.push(Span { column: z * vol.dims[0] + x, low: y as u16 + 1, high });
+                    }
+                }
+            }
+        }
+        let left = open.iter().enumerate().filter_map(|(c, high)| {
+            let (x, z) = (bx * BRICK + c as u32 % BRICK, bz * BRICK + c as u32 / BRICK);
+            high.map(|high| Span { column: z * vol.dims[0] + x, low: 0, high })
+        });
+        out.extend(left);
+        out
+    }
+
+    /// The height of the water's surface over a point that is in it.
+    pub fn surface_over(&self, pos: [f32; 3]) -> Option<f32> {
+        let at = [0, 1, 2].map(|k| pos[k] - self.min[k] as f32);
+        if (0..3).any(|k| !(at[k] >= 0.0 && at[k] < self.dims[k] as f32)) {
+            return None;
+        }
+        let column = at[2] as u32 * self.dims[0] + at[0] as u32;
+        let first = self.spans.partition_point(|s| s.column < column);
+        self.spans[first..]
+            .iter()
+            .take_while(|s| s.column == column)
+            .find(|s| at[1] >= s.low as f32 && at[1] < s.high as f32 / Span::PARTS)
+            .map(|s| s.high as f32 / Span::PARTS + self.min[1] as f32)
+    }
+}
+
 /// The packed ring's water, read back out of the words the shader gets.
 struct Ring {
     min: [i32; 2],
@@ -350,5 +428,38 @@ mod tests {
         let mid = (OPEN_MAX + 1.0).powf(open[8 * w + 8] as f32 / 255.0) - 1.0;
         assert!((12.0..24.0).contains(&mid), "middle of a 32-block pool: {mid}");
         assert_eq!(open[0], 0, "dry land");
+    }
+
+    #[test]
+    fn the_inside_of_a_lake_is_wet_and_the_cave_under_it_is_not() {
+        // A stone floor, water four deep on it, and a cave below. Most of the
+        // water is not in the shell, and neither is any of the cave.
+        let dims = [24, 16, 24];
+        let mut grid = crate::VoxelGrid::dense([100, -8, 100], dims, vec![0; 24 * 16 * 24]);
+        for z in 0..24 {
+            for x in 0..24 {
+                for y in 0..12 {
+                    let i = crate::VoxelGrid::index(dims, x, y, z);
+                    grid.data[i] = match y {
+                        0 | 6 | 7 => 1,
+                        8.. => 2,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        let bodies = [Body::AIR, Body::ROCK, Body::WATER];
+        let (vol, _) = BrickVolume::build(&grid, &[false, true, false], &bodies, &[false; 3]);
+        assert_eq!(vol.material_at(12, 9, 12), 0, "the middle should be buried, or this proves nothing");
+        let pools = Pools::new(&vol, &bodies);
+        let over = |y: f32| pools.surface_over([112.5, y, 112.5]);
+        let top = 4.0 - 1.0 / 9.0;
+        for y in [0.1, 1.5, 3.8] {
+            assert!((over(y).expect("under water") - top).abs() < 0.02, "{y}: {:?}", over(y));
+        }
+        for y in [-4.0, -0.5, 3.95, 6.0, 100.0] {
+            assert_eq!(over(y), None, "{y} is dry");
+        }
+        assert_eq!(pools.surface_over([0.0, 1.0, 0.0]), None, "outside the window");
     }
 }

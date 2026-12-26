@@ -175,6 +175,8 @@ pub struct Renderer {
     horizon_buf: wgpu::Buffer,
     emitter_buf: wgpu::Buffer,
     lights: Lights,
+    /// Where the camera is under water.
+    pools: mcbake::water::Pools,
     atlas_view: wgpu::TextureView,
     tint_view: wgpu::TextureView,
     tex_sampler: wgpu::Sampler,
@@ -279,6 +281,7 @@ impl Renderer {
         let open = mcbake::water::openness(vol, &assets.bodies(), &assets.occluders(), &mut ring);
         let horizon_buf = storage_buf(device, "horizon", &ring);
         let (emitters, field) = emitter_words(vol, assets);
+        let pools = mcbake::water::Pools::new(vol, &assets.bodies());
         let lights = Lights::new(device, field, vol.index.len());
         let emitter_buf = storage_buf(device, "emitters", &emitters);
 
@@ -421,6 +424,7 @@ impl Renderer {
             horizon_buf,
             emitter_buf,
             lights,
+            pools,
             atlas_view,
             tint_view,
             tex_sampler,
@@ -630,8 +634,10 @@ impl Renderer {
     }
 
     pub fn upload_knobs(&self, gpu: &Gpu, knobs: &GpuKnobs) -> Result<()> {
+        let mut knobs = *knobs;
+        knobs.cam_water = self.pools.surface_over(knobs.cam_pos.to_array()).unwrap_or(crate::knobs::DRY);
         let mut bytes = UniformBuffer::new(Vec::<u8>::new());
-        bytes.write(knobs)?;
+        bytes.write(&knobs)?;
         gpu.queue.write_buffer(&self.knob_buf, 0, &bytes.into_inner());
         Ok(())
     }

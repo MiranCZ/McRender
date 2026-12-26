@@ -67,8 +67,9 @@ The image keeps improving for as long as you hold still.
 
 - **Light.** Path-traced sun, sky and block lights with bounces, soft shadows,
   sun shafts through terrain, and fog that caves and mountains can shade.
-- **Water, glass and leaves.** Traced reflections and refraction, stained glass
-  that casts coloured light, sunlight filtering through canopies.
+- **Water, glass and leaves.** Traced reflections and refraction, sunlight
+  rippling over the bed, stained glass that casts coloured light, canopies that
+  let some light through. The camera can go under water.
 - **Denoiser.** Optional, for a clean image from far fewer samples.
 - **Real models.** Every block uses its actual model, texture and biome tint,
   read from the game's own files.

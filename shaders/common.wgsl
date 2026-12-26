@@ -6,6 +6,8 @@
 // Everything here feeds the trace pass, so a change to any field invalidates
 // accumulated samples. Anything that can be re-graded after the fact belongs in
 // `Post` instead.
+const DRY: f32 = -1.0e30;
+
 struct Knobs {
     cam_pos: vec3<f32>,
     cam_fwd: vec3<f32>,
@@ -75,6 +77,8 @@ struct Knobs {
     /// Whether camera rays that escape the voxel window consult the horizon
     /// ring. Off leaves them on the sky dome, as before the ring existed.
     horizon_enabled: u32,
+    /// Height of the water surface over the camera, or DRY out of water.
+    cam_water: f32,
     /// Shadowed fog samples per camera ray per frame. 0 is the off switch: the
     /// unshadowed analytic lobe runs instead, exactly as before shafts existed.
     volumetric_samples: u32,

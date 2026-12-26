@@ -2,6 +2,9 @@ use encase::ShaderType;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+/// `GpuKnobs::cam_water` for a camera in the air. Must match `DRY` in common.wgsl.
+pub const DRY: f32 = -1.0e30;
+
 /// The exact bytes the trace pass sees.
 ///
 /// encase derives WGSL layout rules (vec3 aligned to 16 but sized 12, so a
@@ -69,6 +72,9 @@ pub struct GpuKnobs {
     pub debug_mode: u32,
     pub gi_bounces: u32,
     pub horizon_enabled: u32,
+    /// Height of the water surface over the camera, or [`DRY`]. The renderer
+    /// fills it in, being the one that knows where the water is.
+    pub cam_water: f32,
     /// Shadowed fog samples per camera ray per frame; 0 is the off switch.
     pub volumetric_samples: u32,
 }
@@ -505,6 +511,7 @@ impl Settings {
             // per-pixel loop bound: an absurd value is a device timeout.
             gi_bounces: self.gi_bounces.min(4),
             horizon_enabled: u32::from(self.horizon_enabled),
+            cam_water: DRY,
             // Like the lens, the toggle collapses to the shader's own skip test
             // -- zero samples is what selects the unshadowed lobe -- so off
             // needs no uniform of its own. Clamped for the same reason

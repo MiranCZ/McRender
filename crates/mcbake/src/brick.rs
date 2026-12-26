@@ -372,20 +372,26 @@ impl BrickVolume {
 
     /// CPU mirror of the shader lookup.
     pub fn material_at(&self, x: u32, y: u32, z: u32) -> u16 {
+        self.fluid_at(x, y, z).map_or(0, |(m, _)| m)
+    }
+
+    /// The material of a stored voxel, and how high the fluid in it stands on
+    /// average, if there is any.
+    pub fn fluid_at(&self, x: u32, y: u32, z: u32) -> Option<(u16, f32)> {
         if x >= self.dims[0] || y >= self.dims[1] || z >= self.dims[2] {
-            return 0;
+            return None;
         }
         let (bx, by, bz) = (x / BRICK, y / BRICK, z / BRICK);
         let bi = ((bz * self.brick_dims[1] + by) * self.brick_dims[0] + bx) as usize;
         let off = self.index[bi];
         if off & EMPTY != 0 {
-            return 0;
+            return None;
         }
         let bit = voxel_bit(x % BRICK, y % BRICK, z % BRICK);
         let base = off as usize;
         let word = self.pool[base + (bit >> 5)];
         if word & (1 << (bit & 31)) == 0 {
-            return 0;
+            return None;
         }
         // Rank: how many shell voxels precede this one in the brick.
         let mut rank = 0u32;
@@ -394,12 +400,22 @@ impl BrickVolume {
         }
         rank += (word & ((1u32 << (bit & 31)) - 1)).count_ones();
 
-        self.stored(base + 16, rank as usize)
+        let id = self.id(base + 16, rank as usize);
+        if id & SHAPED == 0 {
+            return Some((id, 1.0));
+        }
+        let at = self.shapes as usize + (id & !SHAPED) as usize * 2;
+        let corners = self.pool[at + 1].to_le_bytes();
+        Some((self.pool[at] as u16, corners.map(f32::from).iter().sum::<f32>() / (4.0 * 255.0)))
+    }
+
+    fn id(&self, mats: usize, rank: usize) -> u16 {
+        (self.pool[mats + rank / 2] >> (16 * (rank & 1))) as u16
     }
 
     /// The material of the `rank`th shell voxel in the list starting at `mats`.
     pub fn stored(&self, mats: usize, rank: usize) -> u16 {
-        let id = (self.pool[mats + rank / 2] >> (16 * (rank & 1))) as u16;
+        let id = self.id(mats, rank);
         if id & SHAPED == 0 {
             return id;
         }

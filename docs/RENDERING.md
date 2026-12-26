@@ -324,12 +324,28 @@ as they do in the game.
 
 The water carries its own set of limits, equally deliberate. Waves perturb only the
 shading normal — the geometry stays flat between its corners, so silhouettes
-and the shoreline are still blocks. A refracted segment is billed as water for its
-whole length even where it exits through a side face, there are no caustics,
-and the sun ray from an underwater bed ignores its own refraction (straight
-line, absorbed over the vertical column). Below the surface the path ends at
-the first vertex: the bed gets sun and an absorbed analytic ambient, not
-bounce light. A camera underwater is unsupported.
+and the shoreline are still blocks. A body of water is taken to end at the level
+the path went in at, or at the surface over the camera, so where it really ends
+through a side face it is billed as water for the rest of the way.
+
+Light goes on below the surface as it does above it: the bed is lit by the sun,
+by block lights and by bounces, all absorbed over the water they cross. A ray
+that comes up against the surface from below leaves through it or, past the
+critical angle, is mirrored back down. The sun reaches the bed bent: steeper,
+spread over the area that takes, and gathered by the waves into caustics. Those
+come from the same waves the surface shows, each taken as a lens over the bed;
+one that would focus long before it gets there is left out, so shallow water has
+a net of ripples on its floor and deep water only slow bands. Only the shadow of
+the bed's sun ray goes straight. A second ray from the surface on cost half as
+much again as everything else on a shore, and shadows now run on across the
+waterline. The bounce below the surface is taken by whole tiles in turns, one
+frame in three, the way the haze is: that is most of its cost for 4% more noise.
+A view full of shallow water takes about 18% longer for all of it, a dry one
+nothing that can be measured.
+
+A camera may be under water. It then sees no haze and no distant ring, and the
+water around it is lit evenly, without shafts. Water seen from inside a cave
+with air under it counts as reaching down to the floor of that air.
 At low sample counts water speckles — reflect/refract is a stochastic choice
 per sample and glitter is genuinely the sun disc found by perturbed mirror
 rays — and both converge with accumulation. The sun
