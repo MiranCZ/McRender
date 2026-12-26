@@ -41,8 +41,10 @@
 //! march jumps that far. It costs no memory: the bits were a sentinel before.
 
 use crate::VoxelGrid;
-use mcassets::material::Wet;
+use crate::fluid::{Fluids, FULL, SHAPED};
+use mcassets::material::Body;
 use rayon::prelude::*;
+use std::collections::HashMap;
 
 pub const BRICK: u32 = 8;
 
@@ -66,7 +68,10 @@ pub struct BrickVolume {
     /// Per brick: word offset into `pool`, or [`EMPTY`] and a distance.
     pub index: Vec<u32>,
     /// Packed records: 16 words of shell mask, then materials as 2x u16 per word.
+    /// After the last of them, from `shapes` on, two words per entry of the shape
+    /// table that ids with [`SHAPED`] index: a material and its corner heights.
     pub pool: Vec<u32>,
+    pub shapes: u32,
     /// World coordinate and material of every emissive shell voxel: the light
     /// list. Shell only -- a fully buried emitter cannot light anything a ray
     /// can reach. Deterministic order (brick index, z-y-x within).
@@ -129,17 +134,19 @@ impl BrickVolume {
     /// `occludes` is indexed by material id: true where a ray that enters the
     /// voxel cannot leave it. See [`mcassets::material::MaterialRecord::occludes`].
     ///
-    /// `water` marks the one asymmetry in the burial rule: water buries water
+    /// `bodies` marks the one asymmetry in the burial rule: water buries water
     /// (a lake's interior is unreachable, because rays either stop at the
     /// surface or skip water entirely), but buries nothing else -- the floor
     /// has to be there when a refracted ray arrives. A block standing in water
     /// buries like water, but is itself one of the things such a ray arrives at.
+    /// A fluid with none above it leaves a gap at its top, so of its neighbours
+    /// it buries only the one below.
     /// `emissive` marks the materials whose shell voxels are collected into the
     /// light list.
     pub fn build(
         grid: &VoxelGrid,
         occludes: &[bool],
-        water: &[Wet],
+        bodies: &[Body],
         emissive: &[bool],
     ) -> (Self, BrickStats) {
         let bd = [
@@ -153,8 +160,10 @@ impl BrickVolume {
         // was the right test only while every block filled its cell; a thin plate,
         // a cross or a cut-out sprite all let a ray past, and whatever is behind
         // has to be recorded or the ray tunnels through the ground. `v_water`
-        // says whether the voxel being buried is itself water.
-        let blocks = |x: i64, y: i64, z: i64, v_water: bool| -> bool {
+        // says whether the voxel being buried is itself water. `over` is for the
+        // neighbour above it, which a gap at the top of does not matter to.
+        let fluids = Fluids { grid, bodies };
+        let blocks = |x: i64, y: i64, z: i64, v_water: bool, over: bool| -> bool {
             if x < 0 || y < 0 || z < 0 {
                 return false;
             }
@@ -163,12 +172,16 @@ impl BrickVolume {
                 return false;
             }
             let nb = grid.get(x, y, z) as usize;
+            let body = bodies.get(nb).copied().unwrap_or(Body::AIR);
+            if !over && body.liquid.is_some_and(|l| fluids.is_low([x, y, z].map(i64::from), l)) {
+                return false;
+            }
             occludes.get(nb).copied().unwrap_or(false)
-                || (v_water && water.get(nb).is_some_and(|&w| w != Wet::No))
+                || (v_water && body.has_water())
         };
 
         // Build each brick independently, then concatenate. Parallel over bricks.
-        type Built = (Vec<u32>, Vec<u16>, Vec<([i32; 3], u16)>);
+        type Built = (Vec<u32>, Vec<(u16, Option<u32>)>, Vec<([i32; 3], u16)>);
         let built: Vec<Option<Built>> = (0..nbricks)
             .into_par_iter()
             .map(|bi| {
@@ -177,7 +190,7 @@ impl BrickVolume {
                 let bz = bi as u32 / (bd[0] * bd[1]);
 
                 let mut mask = vec![0u32; 16];
-                let mut mats: Vec<u16> = Vec::new();
+                let mut mats: Vec<(u16, Option<u32>)> = Vec::new();
                 let mut ems: Vec<([i32; 3], u16)> = Vec::new();
                 let mut any = false;
 
@@ -195,19 +208,27 @@ impl BrickVolume {
                                 continue;
                             }
                             let (ix, iy, iz) = (wx as i64, wy as i64, wz as i64);
-                            let vw = water.get(m as usize) == Some(&Wet::Is);
-                            let enclosed = blocks(ix - 1, iy, iz, vw)
-                                && blocks(ix + 1, iy, iz, vw)
-                                && blocks(ix, iy - 1, iz, vw)
-                                && blocks(ix, iy + 1, iz, vw)
-                                && blocks(ix, iy, iz - 1, vw)
-                                && blocks(ix, iy, iz + 1, vw);
+                            let body = bodies.get(m as usize).copied().unwrap_or(Body::AIR);
+                            let vw = body.pure && body.has_water();
+                            let shut = |gaps: bool| {
+                                blocks(ix - 1, iy, iz, vw, !gaps)
+                                    && blocks(ix + 1, iy, iz, vw, !gaps)
+                                    && blocks(ix, iy - 1, iz, vw, !gaps)
+                                    && blocks(ix, iy + 1, iz, vw, true)
+                                    && blocks(ix, iy, iz - 1, vw, !gaps)
+                                    && blocks(ix, iy, iz + 1, vw, !gaps)
+                            };
+                            let enclosed = shut(true);
                             if enclosed {
                                 continue;
                             }
                             bit_set(&mut mask, voxel_bit(x, y, z));
-                            mats.push(m);
-                            if emissive.get(m as usize).copied().unwrap_or(false) {
+                            // A block full of fluid is the cube its material says.
+                            let shape = body.liquid.map(|l| fluids.shape([ix, iy, iz], l));
+                            mats.push((m, shape.filter(|s| !body.pure || *s != FULL)));
+                            // Lava under a ceiling can be looked at through the
+                            // gap it leaves there, but lights nothing.
+                            if emissive.get(m as usize) == Some(&true) && !shut(false) {
                                 ems.push((
                                     [
                                         grid.min[0] + wx as i32,
@@ -231,8 +252,22 @@ impl BrickVolume {
         let mut shell_voxels = 0usize;
         let mut stored = 0usize;
 
+        let mut table: Vec<[u32; 2]> = Vec::new();
+        let mut seen: HashMap<[u32; 2], u16> = HashMap::new();
+
         for (bi, slot) in built.into_iter().enumerate() {
             let Some((mask, mats, ems)) = slot else { continue };
+            let mats: Vec<u16> = mats
+                .into_iter()
+                .map(|(m, shape)| {
+                    let Some(shape) = shape else { return m };
+                    let entry = [m as u32, shape];
+                    SHAPED | *seen.entry(entry).or_insert_with(|| {
+                        table.push(entry);
+                        (table.len() - 1) as u16
+                    })
+                })
+                .collect();
             index[bi] = pool.len() as u32;
             pool.extend_from_slice(&mask);
             // Materials, two u16 per word.
@@ -246,6 +281,9 @@ impl BrickVolume {
             stored += 1;
         }
 
+        assert!(table.len() <= SHAPED as usize, "more fluid shapes than ids to give them");
+        let shapes = pool.len() as u32;
+        pool.extend(table.iter().flatten());
         assert!(pool.len() < EMPTY as usize, "brick pool overflows its offsets");
         fill_distances(&mut index, bd);
 
@@ -268,6 +306,7 @@ impl BrickVolume {
                 biome_dims: grid.biome_dims,
                 index,
                 pool,
+                shapes,
                 emitters,
             },
             stats,
@@ -355,12 +394,16 @@ impl BrickVolume {
         }
         rank += (word & ((1u32 << (bit & 31)) - 1)).count_ones();
 
-        let m = self.pool[base + 16 + (rank as usize >> 1)];
-        if rank & 1 == 0 {
-            (m & 0xffff) as u16
-        } else {
-            (m >> 16) as u16
+        self.stored(base + 16, rank as usize)
+    }
+
+    /// The material of the `rank`th shell voxel in the list starting at `mats`.
+    pub fn stored(&self, mats: usize, rank: usize) -> u16 {
+        let id = (self.pool[mats + rank / 2] >> (16 * (rank & 1))) as u16;
+        if id & SHAPED == 0 {
+            return id;
         }
+        self.pool[self.shapes as usize + (id & !SHAPED) as usize * 2] as u16
     }
 }
 
@@ -418,7 +461,7 @@ mod tests {
         set(62, 12, 12, 2);
         set(10, 12, 12, 2);
         let occludes = [false, true, true];
-        let (vol, _) = BrickVolume::build(&grid, &occludes, &[Wet::No; 3], &[false, false, true]);
+        let (vol, _) = BrickVolume::build(&grid, &occludes, &[Body::ROCK; 3], &[false, false, true]);
         let reach = vol.emitter_reach(&occludes);
         assert_eq!(vol.emitters.len(), 2);
         for (e, r) in vol.emitters.iter().zip(&reach) {

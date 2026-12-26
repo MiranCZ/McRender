@@ -20,6 +20,8 @@ struct GpuVolume {
     brick_dims: glam::UVec3,
     /// Extent of the biome tint texture, in cells.
     biome_dims: glam::UVec2,
+    /// Where the shape table starts in the brick pool.
+    shapes: u32,
 }
 
 fn storage_buf(device: &wgpu::Device, label: &str, data: &[u32]) -> wgpu::Buffer {
@@ -249,6 +251,7 @@ impl Renderer {
             dims: glam::UVec3::from_array(vol.dims),
             brick_dims: glam::UVec3::from_array(vol.brick_dims),
             biome_dims: glam::UVec2::from_array(vol.biome_dims),
+            shapes: vol.shapes,
         })?;
         let volume_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("volume"),
@@ -261,7 +264,7 @@ impl Renderer {
         let index_buf = storage_buf(device, "brick-index", &vol.index);
         let pool_buf = storage_buf(device, "brick-pool", &vol.pool);
         let mut ring = horizon.to_vec();
-        let open = mcbake::water::openness(vol, &assets.water_mask(), &assets.occluders(), &mut ring);
+        let open = mcbake::water::openness(vol, &assets.bodies(), &assets.occluders(), &mut ring);
         let horizon_buf = storage_buf(device, "horizon", &ring);
         let (emitters, field) = emitter_words(vol, assets);
         let lights = Lights::new(device, field, vol.index.len());

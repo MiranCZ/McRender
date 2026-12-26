@@ -302,6 +302,8 @@ impl HorizonField {
 
         w.reserve(at - HEADER_WORDS);
         for (h, c) in self.height.iter().zip(&self.color) {
+            // Still water stands eight ninths of a block high.
+            let h = if c & FLAG_CELL_WATER != 0 && *h != NO_DATA { h - 1.0 / 9.0 } else { *h };
             w.push(h.to_bits());
             w.push(*c);
         }

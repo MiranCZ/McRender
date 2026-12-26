@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
         let bake_s = t.elapsed().as_secs_f32();
 
         let t = std::time::Instant::now();
-        let (vol, st) = BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
+        let (vol, st) = BrickVolume::build(&grid, &assets.occluders(), &assets.bodies(), &assets.emissive_mask());
         let build_s = t.elapsed().as_secs_f32();
 
         println!(

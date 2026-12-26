@@ -488,7 +488,7 @@ fn main() -> Result<()> {
                 }
             }
             let grid = mcbake::VoxelGrid::dense([0, 0, 0], dims, data);
-            let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
+            let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.bodies(), &assets.emissive_mask());
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
             let (w, h) = (64u32, 64u32);
             let mut r = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;
@@ -682,7 +682,7 @@ fn main() -> Result<()> {
             let assets = assets.load()?;
             let (grid, names) = sheet_grid(&assets, filter.as_deref(), &plinth);
             let span = grid.dims[0].max(grid.dims[2]) as f32;
-            let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
+            let (vol, _) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.bodies(), &assets.emissive_mask());
 
             let gpu = pollster::block_on(gpu::Gpu::headless())?;
             let mut renderer = renderer::Renderer::new(&gpu, shaders.as_deref(), w, h, &vol, &assets, &mcbake::horizon::HorizonField::empty_words())?;

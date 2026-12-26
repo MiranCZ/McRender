@@ -114,7 +114,7 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     let (vol, _) = mcbake::brick::BrickVolume::build(
         &grid,
         &assets.occluders(),
-        &assets.water_mask(),
+        &assets.bodies(),
         &assets.emissive_mask(),
     );
     drop(grid);

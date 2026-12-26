@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use atlas::{Atlas, MipStrategy};
 use biome::Biomes;
 use geom::GeomTable;
-use material::{MaterialRecord, Wet};
+use material::{Body, Liquid, MaterialRecord};
 use model::{BlockstateFile, ModelSet, ResolvedModel, Variant, VariantValue};
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -78,6 +78,8 @@ pub struct Assets {
     /// and for debug shading. Free: it is the last mip of the atlas cell.
     pub avg_color: Vec<[f32; 3]>,
     blocks: HashMap<String, BlockEntry>,
+    /// Water and lava by how many eighths of a block there are, from 1.
+    levels: [[u16; 8]; 2],
     /// Per material, the one it becomes with water around it.
     logged: Vec<u16>,
     pub stats: CompileStats,
@@ -309,6 +311,19 @@ impl Assets {
         (stats.elements, stats.faces, stats.rotations) = (e, f, r);
 
         let water = blocks.get("water").map_or(AIR, |b| b.fallback);
+        let lava = blocks.get("lava").map_or(AIR, |b| b.fallback);
+        let levels = [water, lava].map(|full| {
+            std::array::from_fn(|k| {
+                if k == 7 || full == AIR {
+                    return full;
+                }
+                materials.push(MaterialRecord { amount: k as u8 + 1, ..materials[full as usize].clone() });
+                (materials.len() - 1) as u16
+            })
+        });
+        // The bake stores these ids in 15 bits, and their waterlogged copies
+        // apart from them.
+        anyhow::ensure!(materials.len() < 1 << 15, "more materials than ids to give them");
         let logged = waterlogged_twins(&mut materials, water);
         anyhow::ensure!(materials.len() <= u16::MAX as usize, "more materials than ids to give them");
 
@@ -322,6 +337,7 @@ impl Assets {
             geom,
             avg_color,
             blocks,
+            levels,
             logged,
             stats,
         })
@@ -330,7 +346,11 @@ impl Assets {
     /// Material id for one block state. Unknown blocks resolve to air.
     pub fn material_for(&self, name: &str, props: &HashMap<String, String>) -> u16 {
         let short = model::short_name(name);
-        let id = self.dry_material_for(short, props);
+        let id = match short {
+            "water" | "flowing_water" => self.levels[0][eighths(props) - 1],
+            "lava" | "flowing_lava" => self.levels[1][eighths(props) - 1],
+            _ => self.dry_material_for(short, props),
+        };
         // The blockstate files never mention `waterlogged`, because it changes
         // nothing about the model. The sea plants have no such property either:
         // Java puts water around every one of them.
@@ -378,22 +398,29 @@ impl Assets {
         self.materials.iter().map(MaterialRecord::occludes).collect()
     }
 
-    /// What each material has to do with water, for the bake's asymmetric burial
-    /// rule: water buries water (a lake's depths stay droppable) but buries
-    /// nothing else (the floor has to be there when a refracted ray arrives).
-    pub fn water_mask(&self) -> Vec<Wet> {
-        self.materials.iter().map(MaterialRecord::wet).collect()
+    /// How each material fills its cell, for shaping the fluids and for the
+    /// bake's asymmetric burial rule: water buries water (a lake's depths stay
+    /// droppable) but buries nothing else (the floor has to be there when a
+    /// refracted ray arrives).
+    pub fn bodies(&self) -> Vec<Body> {
+        self.materials.iter().map(MaterialRecord::body).collect()
     }
 
     /// What each material passes for when it is the top of its column seen from
     /// far off or above: itself, or air for a plant, whose blades would be a
     /// block of height noise each. A plant standing in water is the water's
-    /// surface, not a hole down to the bed.
+    /// surface, not a hole down to the bed, and a stream is as much water as the
+    /// lake it runs into.
     pub fn from_above(&self) -> Vec<u16> {
-        (0..).zip(&self.materials).map(|(id, m)| match m.flags & material::FLAG_QUADS_ONLY {
-            0 => id,
-            _ => m.water,
-        }).collect()
+        (0..)
+            .zip(&self.materials)
+            .map(|(id, m)| match m.body() {
+                Body { liquid: Some(Liquid::Water), pure: true, .. } => self.levels[0][7],
+                Body { liquid: Some(Liquid::Lava), .. } => self.levels[1][7],
+                _ if m.flags & material::FLAG_QUADS_ONLY != 0 => m.water,
+                _ => id,
+            })
+            .collect()
     }
 
     /// Per-material emissive flag, for the bake's light-list scan.
@@ -563,6 +590,20 @@ fn slot_mean(atlas: &Atlas, slot: u32) -> [f32; 3] {
     ]
 }
 
+/// Blocks that are a fluid and nothing else.
+pub(crate) fn is_fluid(block: &str) -> bool {
+    matches!(block, "water" | "flowing_water" | "bubble_column" | "lava" | "flowing_lava")
+}
+
+/// How much fluid a `level` stands for. It counts the steps away from a source,
+/// and from 8 on the fluid is falling, which fills the block.
+fn eighths(props: &HashMap<String, String>) -> usize {
+    match props.get("level").and_then(|l| l.parse::<usize>().ok()) {
+        Some(l @ 1..=7) => 8 - l,
+        _ => 8,
+    }
+}
+
 /// Append a copy of every material as it is when water fills the rest of its
 /// cell, and return where each one's copy went.
 ///
@@ -574,7 +615,7 @@ fn waterlogged_twins(materials: &mut Vec<MaterialRecord>, water: u16) -> Vec<u16
     (0..dry)
         .map(|id| {
             let m = &materials[id];
-            if id == AIR as usize || m.occludes() || m.wet() == Wet::Is {
+            if id == AIR as usize || m.occludes() || m.body().pure {
                 return id as u16;
             }
             if m.is_empty() {

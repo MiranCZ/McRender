@@ -12,6 +12,7 @@
 pub mod brick;
 pub mod lights;
 pub mod cache;
+pub mod fluid;
 pub mod horizon;
 pub mod survey;
 pub mod water;
@@ -619,8 +620,8 @@ fn cubes(n: usize) -> Vec<bool> {
 
 /// No material is water, which is what most fixtures below mean.
 #[cfg(test)]
-fn no_water(n: usize) -> Vec<mcassets::material::Wet> {
-    vec![mcassets::material::Wet::No; n]
+fn no_water(n: usize) -> Vec<mcassets::material::Body> {
+    vec![mcassets::material::Body::ROCK; n]
 }
 
 #[cfg(test)]
@@ -710,7 +711,7 @@ mod tests {
 #[cfg(test)]
 mod brick_tests {
     use super::{brick::BrickVolume, cubes, no_water, VoxelGrid};
-    use mcassets::material::Wet;
+    use mcassets::material::Body;
 
     /// A voxel is buried only behind something a ray cannot get through.
     ///
@@ -768,7 +769,7 @@ mod brick_tests {
         }
         let grid = VoxelGrid::dense([0, 0, 0], dims, data);
         let occludes = vec![false, true, false];
-        let water = [Wet::No, Wet::No, Wet::Is];
+        let water = [Body::AIR, Body::ROCK, Body::WATER];
         let (vol, _) = BrickVolume::build(&grid, &occludes, &water, &[]);
 
         assert_eq!(vol.material_at(4, 5, 4), 2, "water surface survives");
@@ -785,7 +786,7 @@ mod brick_tests {
         let mut data = vec![1u16; 8 * 8 * 8];
         data[VoxelGrid::index(dims, 4, 4, 4)] = 2;
         let grid = VoxelGrid::dense([0, 0, 0], dims, data);
-        let (vol, _) = BrickVolume::build(&grid, &[false; 3], &[Wet::No, Wet::Is, Wet::Holds], &[]);
+        let (vol, _) = BrickVolume::build(&grid, &[false; 3], &[Body::AIR, Body::WATER, Body::SOAKED], &[]);
 
         assert_eq!(vol.material_at(4, 4, 4), 2, "the fence survives");
         assert_eq!(vol.material_at(4, 5, 4), 0, "the water round it is buried");
@@ -807,7 +808,7 @@ mod brick_tests {
         }
         let grid = VoxelGrid::dense([0, 0, 0], dims, data);
         let occludes = vec![false, false, false];
-        let water = [Wet::No, Wet::No, Wet::Is];
+        let water = [Body::AIR, Body::ROCK, Body::WATER];
         let (vol, _) = BrickVolume::build(&grid, &occludes, &water, &[]);
 
         assert_eq!(vol.material_at(0, 3, 4), 2, "window-edge water wall survives");

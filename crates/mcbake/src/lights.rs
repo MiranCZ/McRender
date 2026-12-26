@@ -458,7 +458,7 @@ impl Walls {
                 let mut bits = [0u32; 16];
                 let set = (0..512).filter(|i| shell[i >> 5] >> (i & 31) & 1 != 0);
                 for (rank, i) in set.enumerate() {
-                    let m = vol.pool[off + 16 + rank / 2] >> (16 * (rank & 1)) & 0xffff;
+                    let m = vol.stored(off + 16, rank);
                     let stops = occludes.get(m as usize).copied().unwrap_or(false);
                     bits[i >> 5] |= u32::from(stops) << (i & 31);
                 }
@@ -620,7 +620,7 @@ mod tests {
         }
         let g = VoxelGrid::dense([-32, 0, -32], [64, 64, 64], data);
         let occludes = [false, true, false];
-        let (vol, _) = BrickVolume::build(&g, &occludes, &[mcassets::material::Wet::No; 3], &[false, false, true]);
+        let (vol, _) = BrickVolume::build(&g, &occludes, &[mcassets::material::Body::ROCK; 3], &[false, false, true]);
         let n = vol.emitters.len();
         let reach = vol.emitter_reach(&occludes);
         LightField::new(&vol, vec![1.0; n], &reach, &occludes)

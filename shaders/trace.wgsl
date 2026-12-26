@@ -11,7 +11,15 @@ struct Volume {
     brick_dims: vec3<u32>,
     _pad2: u32,
     biome_dims: vec2<u32>,
+    /// Where the shape table starts in `pool`.
+    shapes: u32,
 }
+
+/// Set on a stored voxel whose low bits index the shape table: two words an
+/// entry, the material and its corner heights. Matches `mcbake::fluid::SHAPED`.
+const SHAPED: u32 = 0x8000u;
+/// Heights of a cell with fluid up to its top.
+const FULL: u32 = 0xffffffffu;
 
 /// Set on a brick entry with nothing in it; the low bits are then how many
 /// bricks away the nearest one with something is. Matches `mcbake::brick::EMPTY`.
@@ -20,7 +28,7 @@ const EMPTY: u32 = 0x80000000u;
 @group(0) @binding(0) var<uniform> knobs: Knobs;
 @group(0) @binding(1) var out_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> vol: Volume;
-// Twelve packed words per material; see material.rs for the layout.
+// Six packed words per material, then the models; see material.rs for the layout.
 @group(0) @binding(3) var<storage, read> materials: array<u32>;
 // Per brick: word offset into `pool`, or EMPTY and a distance.
 @group(0) @binding(4) var<storage, read> brick_index: array<u32>;
@@ -675,6 +683,65 @@ fn probe_voxel(
 }
 
 // ---------------------------------------------------------------------------
+// Fluids
+// ---------------------------------------------------------------------------
+
+/// One half of a fluid's top as a plane: the slopes along x and z, then the
+/// height at the cell's own corner. Split along the diagonal the game splits it.
+fn fluid_plane(h: vec4<f32>, near_x: bool) -> vec3<f32> {
+    return select(vec3<f32>(h.z - h.y, h.y - h.x, h.x), vec3<f32>(h.w - h.x, h.z - h.w, h.x), near_x);
+}
+
+/// How far to the fluid in a cell, or FAR, for a ray that enters the cell at
+/// `t_enter`, or starts inside it if that is zero. `o` is relative to the cell.
+///
+/// Only the distance, because this runs inside the march, where every value a
+/// lane has to hold on to is paid for by all of them.
+fn fluid_t(shape: u32, o: vec3<f32>, rd: vec3<f32>, t_enter: f32) -> f32 {
+    if (shape == (shape & 0xffu) * 0x01010101u) {
+        let y = o.y + rd.y * t_enter;
+        let level = f32(shape & 0xffu) / 255.0;
+        if (y < level + FLUSH_EPS) { return select(FAR, t_enter, t_enter > SURFACE_EPS); }
+        if (rd.y >= 0.0) { return FAR; }
+        let t = (level - o.y) / rd.y;
+        let q = o.xz + rd.xz * t;
+        return select(FAR, t, all(abs(q - 0.5) <= vec2<f32>(0.5001)));
+    }
+    // One half at a time: the one it is over, then the one across the diagonal.
+    let h = unpack4x8unorm(shape);
+    let p = o + rd * t_enter;
+    var near_x = p.x > p.z;
+    for (var i = 0u; i < 2u; i++) {
+        let s = fluid_plane(h, near_x);
+        let above = o.y - s.z - dot(s.xy, o.xz);
+        let fall = dot(s.xy, rd.xz) - rd.y;
+        if (i == 0u && above - fall * t_enter < FLUSH_EPS) { return select(FAR, t_enter, t_enter > SURFACE_EPS); }
+        let t = above / fall;
+        let q = o.xz + rd.xz * t;
+        if (fall > 1e-9 && t > t_enter && (q.x > q.y) == near_x && all(abs(q - 0.5) <= vec2<f32>(0.5001))) { return t; }
+        near_x = !near_x;
+    }
+    return FAR;
+}
+
+/// The hit that `fluid_t` found, at `q` in the cell, having come in through the
+/// face `n_enter`. By the very edge of the top, where the block the ray came
+/// over ends and this one's surface goes on, that is still the top.
+fn fluid_probe(id: u32, shape: u32, q: vec3<f32>, t: f32, n_enter: vec3<f32>) -> Probe {
+    let s = fluid_plane(unpack4x8unorm(shape), q.x > q.z);
+    let depth = dot(s.xy, q.xz) + s.z - q.y;
+    let top = n_enter.y >= 0.0 && depth < FLUSH_EPS || n_enter.y > 0.5;
+    var out: Probe;
+    out.hit = true;
+    out.t = t;
+    out.normal = select(n_enter, normalize(vec3<f32>(-s.x, 1.0, -s.y)), top);
+    out.dir = select(dir_of(n_enter), 1u, top);
+    out.face = mat_face_base(id) + out.dir * FACE_WORDS;
+    out.uv = face_uv(face_at(out.face), face_st(q, out.dir), 0u);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Traversal
 // ---------------------------------------------------------------------------
 
@@ -915,7 +982,14 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
         if (!found) { return out; }
 
         let local = vec3<u32>(cell - base);
-        let id = shell_material(off, local);
+        var id = shell_material(off, local);
+        var shape = FULL;
+        let shaped = (id & SHAPED) != 0u;
+        if (shaped) {
+            let at = vol.shapes + (id & ~SHAPED) * 2u;
+            id = pool[at];
+            shape = pool[at + 1u];
+        }
         // A model is a list of surfaces, so a rejected one is not
         // the end of the block. Only a failed alpha test comes back
         // round, and an element shows a ray at most one face, so a
@@ -923,16 +997,25 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
         var t_min = 0.0;
         let head = mat_word(id, 0u);
         let tries = min(MAX_MODEL_HITS, head >> 16u);
-        // A ray that starts inside the cell is past the surface already, the
-        // same test a cube of water makes.
-        let wet = (head & FLAG_WATERLOGGED) != 0u && !skip_water && vt > SURFACE_EPS;
+        // The cube that a fluid's own material describes is not what it looks
+        // like: its shape is, and so is the shape of what a block stands in.
+        let pure = shaped && (head & FLAG_WATERLOGGED) == 0u;
+        var wet_t = FAR;
+        if (shaped && !(skip_water && (head & (FLAG_WATERLOGGED | FLAG_WATER)) != 0u)) {
+            wet_t = fluid_t(shape, ro - vec3<f32>(cell), rd, vt);
+        }
         for (var hits = 0u; hits < tries; hits++) {
-            let p = probe_voxel(id, cell, ro, rd, vt, vn, t_min);
-            if (!p.hit || p.t > max_t) { break; }
-            if (wet) {
-                let flush = p.t <= vt + FLUSH_EPS && dot(p.normal, vn) > 0.99;
-                if (!(flush || p.t < vt - FLUSH_EPS) || mat_alpha_mode(id) == ALPHA_TRANSLUCENT) { break; }
+            var p: Probe;
+            p.hit = false;
+            if (!pure) { p = probe_voxel(id, cell, ro, rd, vt, vn, t_min); }
+            if (wet_t < FAR && (!p.hit || p.t >= wet_t - FLUSH_EPS)) {
+                let flush = p.hit && p.t <= wet_t + FLUSH_EPS && max(p.normal.y, dot(p.normal, vn)) > 0.99;
+                if (!flush || mat_alpha_mode(id) == ALPHA_TRANSLUCENT) {
+                    if (!pure) { id = mat_word(id, 5u); }
+                    p = fluid_probe(id, shape, clamp(ro + rd * wet_t - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0)), wet_t, vn);
+                }
             }
+            if (!p.hit || p.t > max_t) { break; }
             // Flags are fetched only for hits, so rays through
             // waterless terrain pay nothing for the skip test.
             let mf = mat_flags(id);
@@ -981,17 +1064,6 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
             }
             t_min = p.t;
         }
-        if (wet && vt <= max_t) {
-            out.material = mat_word(id, 5u);
-            out.normal = vn;
-            out.t = vt;
-            out.dir = dir_of(vn);
-            out.face = mat_face_base(out.material) + out.dir * FACE_WORDS;
-            let st = face_st(clamp(ro + rd * vt - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0)), out.dir);
-            out.uv = face_uv(face_at(out.face), st, 0u);
-            return out;
-        }
-
         let axis = next_axis(v_tmax);
         vt = min(v_tmax.x, min(v_tmax.y, v_tmax.z));
         v_tmax = select(v_tmax, v_tmax + v_delta, axis);
@@ -1092,6 +1164,15 @@ struct Water {
     rough: f32,
 }
 
+/// The waves on a surface that is not level: a stream has its ripples on top of
+/// its slope.
+fn on_slope(w: Water, n: vec3<f32>) -> Water {
+    var out = w;
+    if (n.y > 0.9999 || n.y < 0.01) { return out; }
+    out.n = normalize(vec3<f32>(w.n.x / w.n.y + n.x / n.y, 1.0, w.n.z / w.n.y + n.z / n.y));
+    return out;
+}
+
 /// How far the wind has blown over water to get here, in blocks: a few on a
 /// pond, `OPEN_MAX` at sea. Baked per four-block cell next to the water colour.
 fn water_fetch(xz: vec2<f32>) -> f32 {
@@ -1106,7 +1187,7 @@ fn unpack_fetch(v: f32) -> f32 {
 /// The surface of the water at `xz`, seen along `dir` from `t` away.
 ///
 /// A sum of waves from `wave_scale` down to ripples, spread around the wind.
-/// The geometry stays a flat voxel top; only the shading normal tilts.
+/// The geometry stays flat between its corners; only the shading normal tilts.
 ///
 /// How high the spectrum reaches is set by the fetch, the way it is on real
 /// water: waves grow longer, as its 2/3 power, and steeper the further the wind
@@ -2203,7 +2284,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             if ((flags & FLAG_WATER) != 0u) {
                 var nw = h.normal;
-                if (h.dir == 1u) { nw = ripple_normal(water_surface(hit_p.xz, rd, h.t, water_fetch(hit_p.xz)), rd, draw2(DIM_RIPPLE)); }
+                if (h.dir == 1u) { nw = ripple_normal(on_slope(water_surface(hit_p.xz, rd, h.t, water_fetch(hit_p.xz)), h.normal), rd, draw2(DIM_RIPPLE)); }
                 color = water_mix(color, rd, nw);
             } else if (mat_alpha_mode(h.material) == ALPHA_TRANSLUCENT) {
                 // The fast preview cannot afford a second trace to see through
@@ -2352,7 +2433,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     // how rough they all are.
                     let blur = select(1.0, 1e4, lobe == LOBE_SAMPLED);
                     let u = draw2(DIM_RIPPLE + depth);
-                    let w = water_surface(p.xz, dir, path_t * blur, water_fetch(p.xz));
+                    let w = on_slope(water_surface(p.xz, dir, path_t * blur, water_fetch(p.xz)), n);
                     nw = ripple_normal(w, dir, u);
                     if (depth < nb) {
                         mirrored = mirror_share(w, dir, reflect(dir, nw), nw);

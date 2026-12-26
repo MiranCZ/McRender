@@ -40,14 +40,35 @@ pub const FLAG_QUADS_ONLY: u32 = 1 << 5;
 /// from the air the water's surface first, and the model only from inside it.
 pub const FLAG_WATERLOGGED: u32 = 1 << 6;
 
-/// What a material has to do with water.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Wet {
-    No,
-    /// A block standing in water: a fence, a slab, a kelp stem.
-    Holds,
-    /// Water and nothing else.
-    Is,
+pub enum Liquid {
+    Water,
+    Lava,
+}
+
+/// How a material fills its cell, as the fluid in it and beside it sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Body {
+    pub liquid: Option<Liquid>,
+    /// Eighths of a full block of it. A source is 8 of them, and so is a fall.
+    pub amount: u8,
+    /// The fluid is all there is, rather than what a fence or a kelp stem stands
+    /// in.
+    pub pure: bool,
+    /// A wall to a fluid, as opposed to air or a plant that it runs out over.
+    pub solid: bool,
+}
+
+impl Body {
+    pub const AIR: Self = Self { liquid: None, amount: 0, pure: false, solid: false };
+    pub const ROCK: Self = Self { solid: true, ..Self::AIR };
+    pub const WATER: Self = Self { liquid: Some(Liquid::Water), amount: 8, pure: true, solid: false };
+    /// Something standing in water.
+    pub const SOAKED: Self = Self { pure: false, ..Self::WATER };
+
+    pub fn has_water(&self) -> bool {
+        self.liquid == Some(Liquid::Water)
+    }
 }
 
 /// 6 u32 per material. Laid out by hand rather than through `encase` because it
@@ -75,6 +96,8 @@ pub struct MaterialRecord {
     pub emission: u8,
     /// The material of the water around a [`FLAG_WATERLOGGED`] one, else 0.
     pub water: u16,
+    /// Eighths of a block of fluid, for the fluids, else 0.
+    pub amount: u8,
 }
 
 impl Default for MaterialRecord {
@@ -91,6 +114,7 @@ impl Default for MaterialRecord {
             f0: 10,
             emission: 0,
             water: 0,
+            amount: 0,
         }
     }
 }
@@ -124,13 +148,20 @@ impl MaterialRecord {
             && (self.flags & FLAG_WATER) == 0
     }
 
-    pub fn wet(&self) -> Wet {
-        if self.flags & FLAG_WATER != 0 {
-            Wet::Is
-        } else if self.flags & FLAG_WATERLOGGED != 0 {
-            Wet::Holds
-        } else {
-            Wet::No
+    pub fn body(&self) -> Body {
+        if self.flags & FLAG_WATERLOGGED != 0 {
+            return Body::SOAKED;
+        }
+        let liquid = match self.amount {
+            0 => None,
+            _ if self.flags & FLAG_WATER != 0 => Some(Liquid::Water),
+            _ => Some(Liquid::Lava),
+        };
+        Body {
+            liquid,
+            amount: self.amount,
+            pure: liquid.is_some(),
+            solid: liquid.is_none() && !self.is_empty() && self.flags & FLAG_QUADS_ONLY == 0,
         }
     }
 
@@ -391,6 +422,9 @@ pub fn compile(block: &str, state: &str, r: &ResolvedModel, atlas: &Atlas) -> Ma
     m.f0 = f0;
     m.emission = em;
     m.flags = flags_for(block, &m);
+    if crate::is_fluid(block) {
+        m.amount = 8;
+    }
     m
 }
 

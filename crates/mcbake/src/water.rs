@@ -13,7 +13,7 @@
 use crate::brick::{voxel_bit, BrickVolume, BRICK, EMPTY};
 use crate::horizon::{FLAG_CELL_WATER, HEADER_WORDS, NO_DATA};
 use crate::BIOME_CELL;
-use mcassets::material::Wet;
+use mcassets::material::Body;
 use rayon::prelude::*;
 
 /// Fetch past which water is as open as it gets, in blocks. Must match
@@ -52,9 +52,9 @@ fn encode(fetch: f32, top: f32) -> u32 {
 }
 
 /// Openness per [`BIOME_CELL`] column of the window, and written into the packed
-/// `ring`. `water` and `occludes` are indexed by material id.
-pub fn openness(vol: &BrickVolume, water: &[Wet], occludes: &[bool], ring: &mut [u32]) -> Vec<u8> {
-    let window = surface(vol, water, occludes);
+/// `ring`. `bodies` and `occludes` are indexed by material id.
+pub fn openness(vol: &BrickVolume, bodies: &[Body], occludes: &[bool], ring: &mut [u32]) -> Vec<u8> {
+    let window = surface(vol, bodies, occludes);
     let ring_view = Ring::read(ring);
 
     // Wide enough past the window that its edge sees the water that goes on
@@ -150,7 +150,7 @@ impl Ring {
 
 /// What each column of the window is topped with, seen through the leaves and
 /// plants that hang over it: a lake does not end under a branch.
-fn surface(vol: &BrickVolume, water: &[Wet], occludes: &[bool]) -> Grid {
+fn surface(vol: &BrickVolume, bodies: &[Body], occludes: &[bool]) -> Grid {
     // Spread over the cell so that no straight stream or edge fools all four.
     const TAPS: [[u32; 2]; 4] = [[0, 1], [2, 0], [1, 3], [3, 2]];
     let dims = vol.biome_dims.map(|d| d as usize);
@@ -170,7 +170,7 @@ fn surface(vol: &BrickVolume, water: &[Wet], occludes: &[bool]) -> Grid {
                     continue;
                 }
                 let m = vol.material_at(x, by * BRICK + y, z);
-                if water.get(m as usize).is_some_and(|&w| w != Wet::No) {
+                if bodies.get(m as usize).is_some_and(Body::has_water) {
                     return true;
                 }
                 if occludes.get(m as usize) == Some(&true) {
@@ -343,7 +343,7 @@ mod tests {
             }
         }
         let grid = VoxelGrid::dense([0, 0, 0], dims, cells);
-        let (occludes, water) = ([false, true, false, false], [Wet::No, Wet::No, Wet::Is, Wet::No]);
+        let (occludes, water) = ([false, true, false, false], [Body::AIR, Body::ROCK, Body::WATER, Body::ROCK]);
         let (vol, _) = BrickVolume::build(&grid, &occludes, &water, &[false; 4]);
         let open = openness(&vol, &water, &occludes, &mut crate::horizon::HorizonField::empty_words());
         let w = vol.biome_dims[0] as usize;

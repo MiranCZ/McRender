@@ -298,6 +298,14 @@ deep as water that open tends to be, so the sea does not change at the edge of
 the window. Views full of water cost 10-15% more than they did with six fixed
 waves.
 
+Fluids have the game's own shapes. A block of water or lava is as high as there
+is fluid in it, its corners are averaged with the blocks around it, and only
+under more of the same fluid is it full. So still water lies a ninth of a block
+below its shore, and a stream slopes. The bake works the corners out and keeps
+them in a table beside the bricks, one entry per distinct shape, so the depths
+of a lake cost nothing. Lava under a ceiling leaves the same gap, but is left out
+of the light list, since it lights nothing.
+
 A waterlogged block shares its cell with the water around it: a ray out of the
 air meets the water's surface first and the block only from inside, except where
 the block reaches that surface itself. The top of an upper slab stands dry, the
@@ -305,8 +313,8 @@ step below it does not. Kelp and seagrass carry water whatever their save says,
 as they do in the game.
 
 The water carries its own set of limits, equally deliberate. Waves perturb only the
-shading normal — the geometry stays a flat voxel top, so silhouettes and the
-shoreline are still voxels. A refracted segment is billed as water for its
+shading normal — the geometry stays flat between its corners, so silhouettes
+and the shoreline are still blocks. A refracted segment is billed as water for its
 whole length even where it exits through a side face, there are no caustics,
 and the sun ray from an underwater bed ignores its own refraction (straight
 line, absorbed over the vertical column). Below the surface the path ends at

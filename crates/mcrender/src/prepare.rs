@@ -85,7 +85,7 @@ pub(crate) fn prepare_with(
         s.at("packing bricks", None);
     }
     let t = std::time::Instant::now();
-    let (vol, bs) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.water_mask(), &assets.emissive_mask());
+    let (vol, bs) = mcbake::brick::BrickVolume::build(&grid, &assets.occluders(), &assets.bodies(), &assets.emissive_mask());
     drop(grid);
 
     eprintln!(

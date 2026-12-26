@@ -419,7 +419,7 @@ fn tint_sources_follow_the_models_and_the_hardcoded_exceptions() {
 /// lake is a fence in a shaft of air, with the water walling it in.
 #[test]
 fn blocks_standing_in_water_bring_the_water_with_them() {
-    use mcassets::material::Wet;
+    use mcassets::material::Body;
     let Some(a) = assets() else { return };
     let water = a.material_for("minecraft:water", &HashMap::new());
     let id = |n: &str, wet: &str| {
@@ -429,15 +429,15 @@ fn blocks_standing_in_water_bring_the_water_with_them() {
 
     for n in ["oak_fence", "oak_slab", "oak_leaves", "glass_pane", "lantern", "fire_coral", "copper_grate"] {
         let (dry, wet) = (id(n, "false"), id(n, "true"));
-        assert_eq!(mat(dry).wet(), Wet::No, "{n}");
-        assert_eq!((mat(wet).wet(), mat(wet).water), (Wet::Holds, water), "{n}");
+        assert_eq!(mat(dry).body().liquid, None, "{n}");
+        assert_eq!((mat(wet).body(), mat(wet).water), (Body::SOAKED, water), "{n}");
         assert_eq!((&mat(wet).geom, mat(wet).emission), (&mat(dry).geom, mat(dry).emission), "{n}");
         assert!(!mat(wet).occludes(), "{n}");
     }
     // These have no such property, because they are never without.
     for n in ["kelp", "kelp_plant", "seagrass", "tall_seagrass"] {
         let m = a.material_for(n, &props(&[("half", "lower")]));
-        assert_eq!(mat(m).wet(), Wet::Holds, "{n}");
+        assert_eq!(mat(m).body(), Body::SOAKED, "{n}");
         assert_eq!(a.from_above()[m as usize], water, "{n} is no hole in the lake it tops");
     }
     // Nothing to see but the water, and no room for any.
@@ -687,7 +687,7 @@ fn the_surveys_water_agrees_with_the_blocks() {
     let extent = 512i32;
     let center = [0i32, 0];
     let (grid, _) = mcbake::bake_window(save, center, extent as u32, (-64, 200), &a).unwrap();
-    let water = a.water_mask();
+    let bodies = a.bodies();
 
     let mut agree = 0usize;
     let mut disagree = 0usize;
@@ -702,7 +702,7 @@ fn the_surveys_water_agrees_with_the_blocks() {
                 if m == 0 {
                     continue;
                 }
-                truth = water[m as usize] != mcassets::material::Wet::No;
+                truth = bodies[m as usize].has_water();
                 break;
             }
 
