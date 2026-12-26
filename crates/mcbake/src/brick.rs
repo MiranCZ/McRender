@@ -41,6 +41,7 @@
 //! march jumps that far. It costs no memory: the bits were a sentinel before.
 
 use crate::VoxelGrid;
+use mcassets::material::Wet;
 use rayon::prelude::*;
 
 pub const BRICK: u32 = 8;
@@ -131,13 +132,14 @@ impl BrickVolume {
     /// `water` marks the one asymmetry in the burial rule: water buries water
     /// (a lake's interior is unreachable, because rays either stop at the
     /// surface or skip water entirely), but buries nothing else -- the floor
-    /// has to be there when a refracted ray arrives.
+    /// has to be there when a refracted ray arrives. A block standing in water
+    /// buries like water, but is itself one of the things such a ray arrives at.
     /// `emissive` marks the materials whose shell voxels are collected into the
     /// light list.
     pub fn build(
         grid: &VoxelGrid,
         occludes: &[bool],
-        water: &[bool],
+        water: &[Wet],
         emissive: &[bool],
     ) -> (Self, BrickStats) {
         let bd = [
@@ -162,7 +164,7 @@ impl BrickVolume {
             }
             let nb = grid.get(x, y, z) as usize;
             occludes.get(nb).copied().unwrap_or(false)
-                || (v_water && water.get(nb).copied().unwrap_or(false))
+                || (v_water && water.get(nb).is_some_and(|&w| w != Wet::No))
         };
 
         // Build each brick independently, then concatenate. Parallel over bricks.
@@ -193,7 +195,7 @@ impl BrickVolume {
                                 continue;
                             }
                             let (ix, iy, iz) = (wx as i64, wy as i64, wz as i64);
-                            let vw = water.get(m as usize).copied().unwrap_or(false);
+                            let vw = water.get(m as usize) == Some(&Wet::Is);
                             let enclosed = blocks(ix - 1, iy, iz, vw)
                                 && blocks(ix + 1, iy, iz, vw)
                                 && blocks(ix, iy - 1, iz, vw)
@@ -416,7 +418,7 @@ mod tests {
         set(62, 12, 12, 2);
         set(10, 12, 12, 2);
         let occludes = [false, true, true];
-        let (vol, _) = BrickVolume::build(&grid, &occludes, &[false; 3], &[false, false, true]);
+        let (vol, _) = BrickVolume::build(&grid, &occludes, &[Wet::No; 3], &[false, false, true]);
         let reach = vol.emitter_reach(&occludes);
         assert_eq!(vol.emitters.len(), 2);
         for (e, r) in vol.emitters.iter().zip(&reach) {

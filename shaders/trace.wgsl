@@ -136,6 +136,8 @@ const FLAG_EMISSIVE: u32 = 2u;
 const FLAG_CUTOUT: u32 = 4u;
 const FLAG_THIN: u32 = 8u;
 const FLAG_FULL_CUBE: u32 = 16u;
+/// Water fills what the model leaves of the cell; word 5 names its material.
+const FLAG_WATERLOGGED: u32 = 64u;
 
 /// Alpha at or above which a translucent texel shades as opaque matter. The
 /// frame lines of the glass art are drawn at 1.0 while every genuinely
@@ -188,6 +190,9 @@ const FAR: f32 = 1e30;
 /// surface it is testing. That is the signature of a shadow ray self-hit, and
 /// rejecting it removes the whole class rather than tuning an offset against it.
 const SURFACE_EPS: f32 = 1e-4;
+
+/// How near the face of its cell a model's own face counts as flush with it.
+const FLUSH_EPS: f32 = 1e-3;
 
 // ---------------------------------------------------------------------------
 // Material access
@@ -776,6 +781,11 @@ fn face_rgba(face: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
 /// `skip_water` makes water voxels pass-through: the refracted ray and any ray
 /// cast from under the surface march to whatever is beyond. The bake's burial
 /// rule keeps the floor in the shell for exactly this caller.
+/// A waterlogged cell is two things, and which one a ray meets depends on where
+/// it comes from. Out of the air it meets the water filling the cell, reported
+/// under the water's own material so that shading never knows the difference --
+/// except where the block reaches the very face the ray came through, as the top
+/// of an upper slab does, and stands dry. With `skip_water` it meets the block.
 /// `shadow` puts the march in filter mode: translucent and thin voxels no
 /// longer stop it, they multiply into `Hit.tint` and the march carries on --
 /// which is how a stained-glass window throws a coloured shadow.
@@ -911,10 +921,18 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
         // round, and an element shows a ray at most one face, so a
         // plain cube never goes round twice however clear its art.
         var t_min = 0.0;
-        let tries = min(MAX_MODEL_HITS, mat_elem_count(id));
+        let head = mat_word(id, 0u);
+        let tries = min(MAX_MODEL_HITS, head >> 16u);
+        // A ray that starts inside the cell is past the surface already, the
+        // same test a cube of water makes.
+        let wet = (head & FLAG_WATERLOGGED) != 0u && !skip_water && vt > SURFACE_EPS;
         for (var hits = 0u; hits < tries; hits++) {
             let p = probe_voxel(id, cell, ro, rd, vt, vn, t_min);
             if (!p.hit || p.t > max_t) { break; }
+            if (wet) {
+                let flush = p.t <= vt + FLUSH_EPS && dot(p.normal, vn) > 0.99;
+                if (!(flush || p.t < vt - FLUSH_EPS) || mat_alpha_mode(id) == ALPHA_TRANSLUCENT) { break; }
+            }
             // Flags are fetched only for hits, so rays through
             // waterless terrain pay nothing for the skip test.
             let mf = mat_flags(id);
@@ -962,6 +980,16 @@ fn trace(ro_w: vec3<f32>, rd: vec3<f32>, max_t: f32, max_steps: u32, cutout: boo
                 return out;
             }
             t_min = p.t;
+        }
+        if (wet && vt <= max_t) {
+            out.material = mat_word(id, 5u);
+            out.normal = vn;
+            out.t = vt;
+            out.dir = dir_of(vn);
+            out.face = mat_face_base(out.material) + out.dir * FACE_WORDS;
+            let st = face_st(clamp(ro + rd * vt - vec3<f32>(cell), vec3<f32>(0.0), vec3<f32>(1.0)), out.dir);
+            out.uv = face_uv(face_at(out.face), st, 0u);
+            return out;
         }
 
         let axis = next_axis(v_tmax);
@@ -2453,9 +2481,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         org = p - n * (1.0 / 128.0) + dir * 1e-3;
                     }
                     // Both halves hold their mip: a pane blurs neither what it
-                    // reflects nor what is behind it.
-                    seg = SEG_SPECULAR;
-                    cur = trace(org, dir, knobs.max_dist, 512u, true, false, false);
+                    // reflects nor what is behind it. One standing in water has
+                    // water on both sides.
+                    let immersed = underwater && (flags & FLAG_WATERLOGGED) != 0u;
+                    seg = select(SEG_SPECULAR, SEG_WATER, immersed);
+                    cur = trace(org, dir, knobs.max_dist, 512u, true, immersed, false);
                     // Deliberately no depth increment: a window does not spend
                     // a bounce.
                     continue;

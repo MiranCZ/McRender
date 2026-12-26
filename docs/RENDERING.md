@@ -298,6 +298,12 @@ deep as water that open tends to be, so the sea does not change at the edge of
 the window. Views full of water cost 10-15% more than they did with six fixed
 waves.
 
+A waterlogged block shares its cell with the water around it: a ray out of the
+air meets the water's surface first and the block only from inside, except where
+the block reaches that surface itself. The top of an upper slab stands dry, the
+step below it does not. Kelp and seagrass carry water whatever their save says,
+as they do in the game.
+
 The water carries its own set of limits, equally deliberate. Waves perturb only the
 shading normal — the geometry stays a flat voxel top, so silhouettes and the
 shoreline are still voxels. A refracted segment is billed as water for its
@@ -305,8 +311,7 @@ whole length even where it exits through a side face, there are no caustics,
 and the sun ray from an underwater bed ignores its own refraction (straight
 line, absorbed over the vertical column). Below the surface the path ends at
 the first vertex: the bed gets sun and an absorbed analytic ambient, not
-bounce light. Waterlogged blocks are dropped by the bake, so kelp and seagrass
-columns pierce the surface as air holes. A camera underwater is unsupported.
+bounce light. A camera underwater is unsupported.
 At low sample counts water speckles — reflect/refract is a stochastic choice
 per sample and glitter is genuinely the sun disc found by perturbed mirror
 rays — and both converge with accumulation. The sun

@@ -36,6 +36,20 @@ pub const FLAG_FULL_CUBE: u32 = 1 << 4;
 /// Every element is a zero-thickness quad: a plant, a rail, a vine, a lily pad.
 pub const FLAG_QUADS_ONLY: u32 = 1 << 5;
 
+/// Water fills whatever the model leaves of the cell. The traversal shows a ray
+/// from the air the water's surface first, and the model only from inside it.
+pub const FLAG_WATERLOGGED: u32 = 1 << 6;
+
+/// What a material has to do with water.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wet {
+    No,
+    /// A block standing in water: a fence, a slab, a kelp stem.
+    Holds,
+    /// Water and nothing else.
+    Is,
+}
+
 /// 6 u32 per material. Laid out by hand rather than through `encase` because it
 /// is a packed record, not a struct of named scalars, and the WGSL side unpacks
 /// it with the same shifts.
@@ -59,6 +73,8 @@ pub struct MaterialRecord {
     pub metalness: u8,
     pub f0: u8,
     pub emission: u8,
+    /// The material of the water around a [`FLAG_WATERLOGGED`] one, else 0.
+    pub water: u16,
 }
 
 impl Default for MaterialRecord {
@@ -74,6 +90,7 @@ impl Default for MaterialRecord {
             metalness: 0,
             f0: 10,
             emission: 0,
+            water: 0,
         }
     }
 }
@@ -107,6 +124,21 @@ impl MaterialRecord {
             && (self.flags & FLAG_WATER) == 0
     }
 
+    pub fn wet(&self) -> Wet {
+        if self.flags & FLAG_WATER != 0 {
+            Wet::Is
+        } else if self.flags & FLAG_WATERLOGGED != 0 {
+            Wet::Holds
+        } else {
+            Wet::No
+        }
+    }
+
+    /// The same block standing in water, whose own material is `water`.
+    pub fn waterlogged(&self, water: u16) -> Self {
+        Self { flags: self.flags | FLAG_WATERLOGGED, water, ..self.clone() }
+    }
+
     /// The constant tint in linear light, white for a material without one. The
     /// packed record keeps the sRGB bytes and the shader decodes them itself.
     pub fn linear_const_tint(&self) -> [f32; 3] {
@@ -130,7 +162,7 @@ impl MaterialRecord {
             self.const_tint,
             elems_at + self.geom.elem_base * crate::geom::ELEM_WORDS as u32,
             faces_at + self.geom.face_base * crate::geom::FACE_WORDS as u32,
-            0,
+            self.water as u32,
         ]
     }
 }
@@ -224,8 +256,8 @@ fn gated_emission(block: &str, state: &StateKey) -> Option<u8> {
         "ender_chest" => Some(50),
         "dragon_egg" => Some(40),
         "brewing_stand" => Some(35),
-        // Vanilla pickles only glow underwater; waterlogging is not modelled,
-        // so a dim always-on is right in the oceans they generate in.
+        // Vanilla pickles only glow underwater, which is where they generate, so
+        // a dim always-on is right for all but the rare one placed on land.
         "sea_pickle" => Some(90),
         _ => None,
     }

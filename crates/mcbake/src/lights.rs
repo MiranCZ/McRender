@@ -620,7 +620,7 @@ mod tests {
         }
         let g = VoxelGrid::dense([-32, 0, -32], [64, 64, 64], data);
         let occludes = [false, true, false];
-        let (vol, _) = BrickVolume::build(&g, &occludes, &[false; 3], &[false, false, true]);
+        let (vol, _) = BrickVolume::build(&g, &occludes, &[mcassets::material::Wet::No; 3], &[false, false, true]);
         let n = vol.emitters.len();
         let reach = vol.emitter_reach(&occludes);
         LightField::new(&vol, vec![1.0; n], &reach, &occludes)

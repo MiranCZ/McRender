@@ -104,12 +104,11 @@ pub struct MapData {
 impl MapData {
     pub const EMPTY: i32 = i32::MIN;
 
-    /// `surface` says which materials count as the surface, indexed by material
-    /// id. The caller excludes plants (the cross shape): a meadow coloured by
-    /// every blade of tall grass is one block of height noise per blade, and
-    /// the eye expects the ground under it -- which is also what Minecraft's
-    /// own maps show.
-    pub fn build(grid: &VoxelGrid, surface: &[bool]) -> Self {
+    /// `seen` is [`Assets::from_above`]: what each material counts as here, with
+    /// 0 for the plants. A meadow coloured by every blade of tall grass is one
+    /// block of height noise per blade, and the eye expects the ground under it
+    /// -- which is also what Minecraft's own maps show.
+    pub fn build(grid: &VoxelGrid, seen: &[u16]) -> Self {
         let [w, h, d] = grid.dims;
         let mut height = vec![Self::EMPTY; (w * d) as usize];
         let mut top = vec![0u16; (w * d) as usize];
@@ -121,7 +120,8 @@ impl MapData {
                 for x in 0..w {
                     for y in (0..h).rev() {
                         let m = grid.get(x, y, z as u32);
-                        if m == 0 || !surface.get(m as usize).copied().unwrap_or(true) {
+                        let m = seen.get(m as usize).copied().unwrap_or(m);
+                        if m == 0 {
                             continue;
                         }
                         hrow[x as usize] = grid.min[1] + y as i32;
@@ -619,8 +619,8 @@ fn cubes(n: usize) -> Vec<bool> {
 
 /// No material is water, which is what most fixtures below mean.
 #[cfg(test)]
-fn no_water(n: usize) -> Vec<bool> {
-    vec![false; n]
+fn no_water(n: usize) -> Vec<mcassets::material::Wet> {
+    vec![mcassets::material::Wet::No; n]
 }
 
 #[cfg(test)]
@@ -685,7 +685,7 @@ mod tests {
         let grid = VoxelGrid::dense([-10, 60, 20], dims, data);
 
         // Material 3 is a plant: never the surface. Water (2) is.
-        let map = MapData::build(&grid, &[false, true, true, false]);
+        let map = MapData::build(&grid, &[0, 1, 2, 0]);
         assert_eq!(map.height_at(-10, 20), Some(63), "plain ground column");
         assert_eq!(map.height_at(-9, 20), Some(63), "plant is skipped, ground read");
         assert_eq!(map.top[1], 1, "top material under the plant is the ground");
@@ -710,6 +710,7 @@ mod tests {
 #[cfg(test)]
 mod brick_tests {
     use super::{brick::BrickVolume, cubes, no_water, VoxelGrid};
+    use mcassets::material::Wet;
 
     /// A voxel is buried only behind something a ray cannot get through.
     ///
@@ -767,13 +768,27 @@ mod brick_tests {
         }
         let grid = VoxelGrid::dense([0, 0, 0], dims, data);
         let occludes = vec![false, true, false];
-        let water = vec![false, false, true];
+        let water = [Wet::No, Wet::No, Wet::Is];
         let (vol, _) = BrickVolume::build(&grid, &occludes, &water, &[]);
 
         assert_eq!(vol.material_at(4, 5, 4), 2, "water surface survives");
         assert_eq!(vol.material_at(4, 4, 4), 0, "interior water is buried");
         assert_eq!(vol.material_at(4, 2, 4), 1, "the bed survives under water");
         assert_eq!(vol.material_at(4, 1, 4), 0, "stone under stone stays buried");
+    }
+
+    /// A fence in a lake: no surface of the water round it can be reached, but
+    /// the fence can, by the ray that marches through the water.
+    #[test]
+    fn a_block_standing_in_water_buries_water_and_is_kept() {
+        let dims = [8u32, 8, 8];
+        let mut data = vec![1u16; 8 * 8 * 8];
+        data[VoxelGrid::index(dims, 4, 4, 4)] = 2;
+        let grid = VoxelGrid::dense([0, 0, 0], dims, data);
+        let (vol, _) = BrickVolume::build(&grid, &[false; 3], &[Wet::No, Wet::Is, Wet::Holds], &[]);
+
+        assert_eq!(vol.material_at(4, 4, 4), 2, "the fence survives");
+        assert_eq!(vol.material_at(4, 5, 4), 0, "the water round it is buried");
     }
 
     /// Out-of-bounds neighbours never bury, so an ocean sliced by the bake
@@ -792,7 +807,7 @@ mod brick_tests {
         }
         let grid = VoxelGrid::dense([0, 0, 0], dims, data);
         let occludes = vec![false, false, false];
-        let water = vec![false, false, true];
+        let water = [Wet::No, Wet::No, Wet::Is];
         let (vol, _) = BrickVolume::build(&grid, &occludes, &water, &[]);
 
         assert_eq!(vol.material_at(0, 3, 4), 2, "window-edge water wall survives");

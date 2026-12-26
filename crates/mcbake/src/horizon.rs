@@ -55,8 +55,9 @@ const CACHE_MAGIC: u32 = 0x4d43_4830; // "MCH0"
 /// colour a material resolves to moves. Bumped when models became element lists
 /// and a block's colour started coming from the face its top element declares,
 /// again when tints were decoded as the window's are, and again when blocks
-/// 26.4.1 saves by name alone got their default properties back.
-const CACHE_VERSION: u32 = 7;
+/// 26.4.1 saves by name alone got their default properties back, and when water
+/// with a plant in it became water.
+const CACHE_VERSION: u32 = 8;
 
 /// Surface heights and colours on a square grid of `cell`-block cells.
 pub struct HorizonField {
@@ -365,8 +366,7 @@ pub fn bake_horizon_with(
     let mut height = vec![NO_DATA; (dims * dims) as usize];
     let mut color = vec![0u32; (dims * dims) as usize];
 
-    let surface: Vec<bool> =
-        assets.materials.iter().map(|m| m.flags & material::FLAG_QUADS_ONLY == 0).collect();
+    let seen = assets.from_above();
     let is_water: Vec<bool> =
         assets.materials.iter().map(|m| m.flags & material::FLAG_WATER != 0).collect();
 
@@ -423,12 +423,12 @@ pub fn bake_horizon_with(
                 let pal: Vec<u16> = bs
                     .palette
                     .iter()
-                    .map(|b| assets.material_for(&b.name, &b.properties))
+                    .map(|b| seen[assets.material_for(&b.name, &b.properties) as usize])
                     .collect();
                 let base = section.y as i32 * 16;
                 for (i, &p) in bs.indices().iter().enumerate() {
                     let m = pal[p as usize];
-                    if m == 0 || !surface.get(m as usize).copied().unwrap_or(true) {
+                    if m == 0 {
                         continue;
                     }
                     let y = base + (i >> 8) as i32;

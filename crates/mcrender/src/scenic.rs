@@ -110,12 +110,7 @@ pub fn run(args: Args, assets: &Assets) -> Result<()> {
     eprintln!();
     log(t, "window generated");
 
-    let surface: Vec<bool> = assets
-        .materials
-        .iter()
-        .map(|m| m.flags & mcassets::material::FLAG_QUADS_ONLY == 0)
-        .collect();
-    let map = MapData::build(&grid, &surface);
+    let map = MapData::build(&grid, &assets.from_above());
     let (vol, _) = mcbake::brick::BrickVolume::build(
         &grid,
         &assets.occluders(),

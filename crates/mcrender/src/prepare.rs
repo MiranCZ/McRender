@@ -76,18 +76,10 @@ pub(crate) fn prepare_with(
     let camera = mcbake::suggest_camera(&grid);
     let dense = grid.bytes();
 
-    // Plants do not count as the map's surface: a meadow coloured block-by-block
-    // by its tall grass is noise, and the eye expects the ground under it. A
-    // block made entirely of thin quads is exactly that family.
-    let surface: Vec<bool> = assets
-        .materials
-        .iter()
-        .map(|m| m.flags & mcassets::material::FLAG_QUADS_ONLY == 0)
-        .collect();
     if let Some(s) = sink {
         s.at("building the map", None);
     }
-    let map = mcbake::MapData::build(&grid, &surface);
+    let map = mcbake::MapData::build(&grid, &assets.from_above());
 
     if let Some(s) = sink {
         s.at("packing bricks", None);

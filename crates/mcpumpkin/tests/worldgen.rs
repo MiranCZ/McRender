@@ -82,9 +82,7 @@ fn stitching_closes_the_horizon_seam_and_leaves_the_distance_alone() {
     let Some(a) = assets() else { return };
     let world = World::new(SEED);
     let grid = window(&a, CENTER, 256);
-    let surface: Vec<bool> =
-        a.materials.iter().map(|m| m.flags & mcassets::material::FLAG_QUADS_ONLY == 0).collect();
-    let map = MapData::build(&grid, &surface);
+    let map = MapData::build(&grid, &a.from_above());
     let cal = world.calibrate(&map, &a);
     let plain = world.horizon(CENTER, 1024, 4, &a, &cal);
     let mut field = world.horizon(CENTER, 1024, 4, &a, &cal);
