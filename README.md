@@ -104,7 +104,7 @@ crates/mcbake/    .mca + materials -> sparse shell volume + biome tint grid
 crates/mcpumpkin/ worldgen via Pumpkin: in memory for `scenic`, to disk for `pregen --pumpkin`
 crates/mcrender/  wgpu app: launcher, renderer, knobs, presets, export; owns the CLI
 shaders/          *.wgsl, composed by naga_oil; built in, but reloaded live from here
-scripts/          recon.py; pregen.sh, a shortcut for `mcrender pregen`
+scripts/          recon.py, defaults.py: run after a Minecraft update; pregen.sh, a shortcut for `mcrender pregen`
 assets/looks/     shipped presets
 assets/cams/      camera bookmarks
 docs/             usage, rendering notes, file formats

@@ -54,8 +54,9 @@ const CACHE_MAGIC: u32 = 0x4d43_4830; // "MCH0"
 /// A ring stores baked colours, not material ids, so it goes stale whenever the
 /// colour a material resolves to moves. Bumped when models became element lists
 /// and a block's colour started coming from the face its top element declares,
-/// and again when tints were decoded as the window's are.
-const CACHE_VERSION: u32 = 6;
+/// again when tints were decoded as the window's are, and again when blocks
+/// 26.4.1 saves by name alone got their default properties back.
+const CACHE_VERSION: u32 = 7;
 
 /// Surface heights and colours on a square grid of `cell`-block cells.
 pub struct HorizonField {

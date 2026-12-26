@@ -15,6 +15,7 @@
 
 pub mod bits;
 pub mod chunk;
+pub mod defaults;
 pub mod level;
 pub mod paths;
 pub mod region;

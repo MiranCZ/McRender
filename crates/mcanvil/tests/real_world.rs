@@ -88,6 +88,20 @@ fn every_versions_biomes_and_states_have_the_length_they_are_read_at() {
     }
 }
 
+/// 26.4.1 leaves out every property of a block in its default state. Whatever the
+/// file spells out or leaves out, a block has to come back with all of them.
+#[test]
+fn no_block_is_read_without_its_properties() {
+    for (version, region) in regions_by_version() {
+        let (chunks, _) = region.chunks().expect("read region");
+        let palettes = chunks.iter().flat_map(|c| &c.sections).filter_map(|s| s.block_states.as_ref());
+        for state in palettes.flat_map(|b| &b.palette) {
+            let want = mcanvil::defaults::of(&state.name).map_or(0, |p| p.len());
+            assert_eq!(state.properties.len(), want, "{version}: {state:?}");
+        }
+    }
+}
+
 /// Every region in the save, for tests that need to reason about the edge.
 fn all_regions() -> Vec<(i32, i32, PathBuf)> {
     let Some(world) = world_root() else { return vec![] };

@@ -117,3 +117,22 @@ fn a_saved_world_bakes_to_the_window_generated_in_memory() {
     eprintln!("{differ} voxels differ ({:.4}%)", share * 100.0);
     assert!(share < 0.001, "{:.3}% of the voxels differ", share * 100.0);
 }
+
+/// Two lists of what a block is by default, taken from the game separately: ours
+/// from the server's report, theirs from Pumpkin's own extractor. A block missing
+/// or changed after a version bump shows up here.
+#[test]
+fn default_states_agree_with_pumpkins() {
+    let mut checked = 0;
+    for (name, props) in mcanvil::defaults::all() {
+        let block = pumpkin_data::Block::from_name(name).unwrap_or_else(|| panic!("no {name}"));
+        let id = block.default_state.id;
+        let theirs: std::collections::HashMap<String, String> = block
+            .properties(id)
+            .map(|p| p.to_props().into_iter().map(|p| (p.key().to_str().to_string(), p.value_str().to_string())).collect())
+            .unwrap_or_default();
+        assert_eq!(&theirs, props, "{name}");
+        checked += 1;
+    }
+    assert!(checked > 800);
+}

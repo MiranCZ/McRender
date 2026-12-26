@@ -28,6 +28,11 @@ reader takes either form, since an updated world holds both:
 - A block palette entry used to be `{Name, Properties?}`. Now it is a plain string
   when no state in the palette has properties, and otherwise `{id, properties}`, with
   the ones that have none boxed as `{"": name}`, because an NBT list holds one type.
+- A block in its **default state** is written as its name alone, with nothing to say
+  that properties were left out: an upright log is just `minecraft:oak_log`. No file
+  in the client jar lists the defaults. `crates/mcanvil/src/defaults.txt` does, made
+  from the server's own report by `scripts/defaults.py`, which has to be run again
+  for a new version.
 - **`biomes` holds one entry per block, 4096 to a section, under the same key** that
   held 64, one per 4x4x4 cell. Only the length of `data` tells them apart. Unpacked
   at the old size every index is still valid, so nothing fails: 12% of the cells just

@@ -16,7 +16,7 @@
 //! - `SkyLight`/`BlockLight` are present on only some sections, so they must be
 //!   optional rather than assumed.
 
-use crate::bits;
+use crate::{bits, defaults};
 use serde::{de, Deserialize, Deserializer};
 use std::{collections::HashMap, fmt};
 
@@ -129,6 +129,10 @@ pub struct BlockStates {
 /// - `{"": "minecraft:stone"}`, when another one does. An NBT list holds one type,
 ///   so the bare names are boxed to sit beside the compounds;
 /// - `{id, properties}`, for a state that has some.
+///
+/// A bare name in 26.4.1 also stands for the *default* state of a block that does
+/// have properties: an upright log is just its name. Those are filled back in
+/// here, so that nothing downstream has to know. 26.2 wrote every state out.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlockState {
     pub name: String,
@@ -149,7 +153,7 @@ impl<'de> Deserialize<'de> for BlockState {
             }
 
             fn visit_str<E: de::Error>(self, name: &str) -> Result<BlockState, E> {
-                Ok(BlockState { name: name.into(), properties: HashMap::new() })
+                Ok(BlockState::from_file(name.into(), HashMap::new()))
             }
 
             fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<BlockState, A::Error> {
@@ -164,7 +168,7 @@ impl<'de> Deserialize<'de> for BlockState {
                     }
                 }
                 let name = name.ok_or_else(|| de::Error::custom("a block state with no name"))?;
-                Ok(BlockState { name, properties })
+                Ok(BlockState::from_file(name, properties))
             }
         }
 
@@ -173,6 +177,15 @@ impl<'de> Deserialize<'de> for BlockState {
 }
 
 impl BlockState {
+    /// What a palette entry stands for.
+    fn from_file(name: String, properties: HashMap<String, String>) -> Self {
+        let properties = match defaults::of(&name) {
+            Some(default) if properties.is_empty() => default.clone(),
+            _ => properties,
+        };
+        Self { name, properties }
+    }
+
     pub fn is_air(&self) -> bool {
         matches!(
             self.name.as_str(),
@@ -309,6 +322,27 @@ mod tests {
         assert_eq!(palettes(&old), palettes(&new));
         assert_eq!(palettes(&new)[1][1].prop("axis"), Some("y"));
         assert_eq!(palettes(&new)[0][0].name, "minecraft:stone");
+    }
+
+    /// An upright log is saved as its name alone. Read as a log with no direction
+    /// it came out lying down, in every tree of every 26.4.1 world.
+    #[test]
+    fn a_bare_name_is_the_default_state() {
+        use fastnbt::nbt;
+        let read = |v: fastnbt::Value| -> BlockStates {
+            fastnbt::from_bytes(&fastnbt::to_bytes(&v).unwrap()).unwrap()
+        };
+        let alone = read(nbt!({ "palette": ["minecraft:acacia_log", "minecraft:stone"] })).palette;
+        assert_eq!(alone[0].prop("axis"), Some("y"));
+        assert!(alone[1].properties.is_empty());
+
+        let boxed = read(nbt!({ "palette": [
+            { "": "minecraft:tube_coral" },
+            { "id": "minecraft:acacia_log", "properties": { "axis": "x" } },
+        ] }))
+        .palette;
+        assert!(boxed[0].is_waterlogged());
+        assert_eq!(boxed[1].prop("axis"), Some("x"));
     }
 
     #[test]
